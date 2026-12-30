@@ -136,6 +136,7 @@ enum {
     N_seccomp       = 277,
     N_memfd_create  = 279,
     N_bpf           = 280,
+    N_execveat      = 281,
     N_statx         = 291,
     N_openat2       = 437,
     N_faccessat2    = 439,
@@ -147,6 +148,7 @@ enum {
     ESRCH        = 3,
     EINTR        = 4,
     EIO          = 5,
+    ENOEXEC      = 8,
     EBADF        = 9,
     EAGAIN       = 11,
     ENOMEM       = 12,
@@ -197,6 +199,7 @@ extern "C" void rt_sigreturn();
 
 int  install_filter();
 void install_sigsys();
+int  resolve_guest_path(const char* guest, char* out, u64 out_cap, bool follow_final, char* out_guest_rel = nullptr, u64 rel_cap = 0);
 
 // Device & Binder hooks
 i64  dev_open(const char* guest_path, int flags);

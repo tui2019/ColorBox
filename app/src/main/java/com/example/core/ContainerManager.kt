@@ -523,11 +523,26 @@ class ContainerManager(private val context: Context) {
         }
         val (rtEntryAddr, hostPageSize) = patchParams
         val rootCanon = runCatching { root.canonicalPath + File.separator }.getOrNull() ?: return 0
-        val targets = listOf(
+        // Only patch linker64 binaries whose .stubs page is mapped by runtime/main.cc load_elf64().
+        // Shared libraries (libc.so) are loaded by guest linker64 without .stubs and use the
+        // seccomp SIGSYS fast-fallback path cleanly. Restore any previously patched libc.so.orig.
+        val unpatchTargets = listOf(
             File(root, "apex/com.android.runtime/lib64/bionic/libc.so"),
+            File(root, "system/lib64/bootstrap/libc.so")
+        )
+        for (lib in unpatchTargets) {
+            val orig = File(lib.parentFile, "${lib.name}.orig")
+            val stubs = File(lib.parentFile, "${lib.name}.stubs")
+            if (orig.exists() && orig.isFile) {
+                runCatching {
+                    orig.copyTo(lib, overwrite = true)
+                    stubs.delete()
+                }
+            }
+        }
+
+        val targets = listOf(
             File(root, "apex/com.android.runtime/bin/linker64"),
-            File(root, "system/lib64/bootstrap/libc.so"),
-            File(root, "system/lib64/libc.so"),
             File(root, "system/bin/bootstrap/linker64"),
             File(root, "system/bin/linker64")
         )

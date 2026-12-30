@@ -123,17 +123,17 @@ struct LoadedImg {
     char interp[256];
 };
 
-static i64 open_in_root(const char* guest_path) {
+static i64 open_in_root(const char* guest_path, char* resolved_rel = nullptr, u64 rel_cap = 0) {
     char p[512];
-    u64 glen = strlen(guest_path);
-    if ((u64)rootlen + glen + 1 >= sizeof(p)) return -ENAMETOOLONG;
-    memcpy(p, root, (u64)rootlen);
-    memcpy(p + rootlen, guest_path, glen + 1);
+    int e = resolve_guest_path(guest_path, p, sizeof(p), true, resolved_rel, rel_cap);
+    if (e < 0) return e;
     return sc(N_openat, (u64)-100, (u64)p, 02000000 /* O_CLOEXEC */);
 }
 
 static int load_elf64(const char* path, LoadedImg& out, bool check_stubs) {
-    i64 fd = open_in_root(path);
+    char resolved_rel[320];
+    resolved_rel[0] = 0;
+    i64 fd = open_in_root(path, resolved_rel, sizeof(resolved_rel));
     if (fd < 0) return (int)fd;
 
     Elf64Ehdr eh;
@@ -164,14 +164,16 @@ static int load_elf64(const char* path, LoadedImg& out, bool check_stubs) {
     lo &= pmask;
     hi = (hi + host_pagesz - 1ul) & pmask;
 
-    // Optional Bionic .stubs trampoline page mapped directly behind linker64/libc
+    // Optional Bionic .stubs trampoline page mapped directly behind linker64
+    // Check resolved symlink target (e.g. /apex/com.android.runtime/bin/linker64.stubs)
     u64 stub_len = 0;
     i64 stub_fd = -1;
     if (check_stubs) {
-        char sp[320];
-        u64 plen = strlen(path);
+        const char* stub_base = resolved_rel[0] ? resolved_rel : path;
+        char sp[336];
+        u64 plen = strlen(stub_base);
         if (plen + 7 < sizeof(sp)) {
-            memcpy(sp, path, plen);
+            memcpy(sp, stub_base, plen);
             memcpy(sp + plen, ".stubs", 7);
             stub_fd = open_in_root(sp);
             if (stub_fd >= 0) {
