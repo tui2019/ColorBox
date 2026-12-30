@@ -60,4 +60,14 @@ class ExampleRobolectricTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("ota_direct_url_input").assertIsDisplayed()
     }
+
+    @Test
+    fun `logs screen exposes copy share and save actions`() {
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("nav_logs").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("copy_logs_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("share_logs_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("save_logs_button").assertIsDisplayed()
+    }
 }

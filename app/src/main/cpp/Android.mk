@@ -11,7 +11,8 @@ LOCAL_MODULE := cos_bridge
 LOCAL_SRC_FILES := \
     bridge/bridge_jni.cc \
     bridge/vulkan_probe.cc \
-    bridge/display_bridge.cc
+    bridge/display_bridge.cc \
+    bridge/erofs_unpack.cc
 LOCAL_C_INCLUDES := $(LOCAL_PATH)
 LOCAL_CPPFLAGS := $(COS_COMMON_CPPFLAGS)
 LOCAL_LDLIBS := -landroid -llog -ldl

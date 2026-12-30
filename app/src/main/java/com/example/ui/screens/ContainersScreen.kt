@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +28,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material3.AlertDialog
@@ -68,10 +68,10 @@ import com.example.core.DownloadState
 import com.example.core.FirmwareDownloader
 import com.example.core.HardwareTelemetry
 import com.example.core.OplusRegion
-import com.example.core.OtaInspectionResult
 import com.example.core.OtaQueryResult
 import com.example.core.ResolvedOtaPackage
 import com.example.core.RuntimeProcessStatus
+import com.example.core.UnpackState
 import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -82,7 +82,8 @@ fun ContainersScreen(
     containers: List<ContainerConfig>,
     runtimeStatus: RuntimeProcessStatus,
     downloadState: DownloadState,
-    lastOta: OtaInspectionResult?,
+    unpackState: UnpackState,
+    lastOtaError: String?,
     otaQueryResult: OtaQueryResult?,
     isQueryingOta: Boolean,
     onSelectGpuMode: (BootGpuMode) -> Unit,
@@ -93,8 +94,10 @@ fun ContainersScreen(
     onResumeDownload: () -> Unit,
     onCancelDownload: () -> Unit,
     onDismissDownloadCard: () -> Unit,
+    onDismissOtaError: () -> Unit,
     onImportOta: () -> Unit,
     onCreateSandbox: (String, String) -> Unit,
+    onUnpackContainer: (ContainerConfig) -> Unit,
     onBootContainer: (ContainerConfig) -> Unit,
     onStopContainer: () -> Unit,
     onDeleteContainer: (String) -> Unit
@@ -199,7 +202,7 @@ fun ContainersScreen(
                     }
 
                     Text(
-                        text = "Unrooted userspace container with Path A stock Mali Vulkan (no PanVK), Emulator CPU fallback for testing without GPU accel, and in-app OPLUS OTA downloader.",
+                        text = "Unrooted userspace container with Path A stock Mali Vulkan (no PanVK), CrAU v2 + EROFS ColorOS 17 unpacker, and in-app OPLUS OTA downloader.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = scheme.onSurfaceVariant
                     )
@@ -226,7 +229,6 @@ fun ContainersScreen(
                         )
                     }
 
-                    // Quick Boot GPU Mode Selector (Path A Stock Mali vs Emulator CPU Mode)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -310,8 +312,9 @@ fun ContainersScreen(
             }
         }
 
-        // Active / Paused / Completed Resumable OTA Download Card
-        if (downloadState.phase != DownloadPhase.IDLE) {
+        // Only show DownloadProgressCard while actively downloading, paused, or failed
+        // (once completed, the firmware is represented directly on its ContainerCard below)
+        if (downloadState.phase != DownloadPhase.IDLE && downloadState.phase != DownloadPhase.COMPLETED) {
             item {
                 DownloadProgressCard(
                     state = downloadState,
@@ -323,10 +326,41 @@ fun ContainersScreen(
             }
         }
 
-        // Last inspected OTA card
-        if (lastOta != null) {
+        // Only show OTA error banner if an import/inspection failed
+        if (lastOtaError != null) {
             item {
-                OtaSummaryCard(ota = lastOta)
+                val scheme = MaterialTheme.colorScheme
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = scheme.errorContainer.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, scheme.error, RoundedCornerShape(16.dp))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "FIRMWARE ERROR",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = scheme.error
+                            )
+                            Text(
+                                text = lastOtaError,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurface
+                            )
+                        }
+                        IconButton(onClick = onDismissOtaError) {
+                            Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = scheme.error)
+                        }
+                    }
+                }
             }
         }
 
@@ -337,7 +371,7 @@ fun ContainersScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "STAGED CONTAINERS (${containers.size})",
+                    text = "CONTAINERS (${containers.size})",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -374,11 +408,11 @@ fun ContainersScreen(
                             tint = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            text = "No containers staged yet",
+                            text = "No firmware containers yet",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = "Download a ColorOS 17 / AOSP 17 OTA image directly in-app or import one from storage.",
+                            text = "Tap Download OTA above to fetch ColorOS 17 directly from OPPO, or Import Local to pick a downloaded OTA archive.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -388,9 +422,13 @@ fun ContainersScreen(
         } else {
             items(containers, key = { it.id }) { container ->
                 val isActive = runtimeStatus.activeContainerId == container.id
+                val thisUnpack = if (unpackState.containerId == container.id) unpackState else null
                 ContainerCard(
                     container = container,
                     isActive = isActive,
+                    unpackState = thisUnpack,
+                    anyUnpacking = unpackState.isUnpacking,
+                    onUnpack = { onUnpackContainer(container) },
                     onBoot = { onBootContainer(container) },
                     onStop = onStopContainer,
                     onDelete = { onDeleteContainer(container.id) }
@@ -410,7 +448,6 @@ private fun DownloadProgressCard(
 ) {
     val scheme = MaterialTheme.colorScheme
     val borderColor = when (state.phase) {
-        DownloadPhase.COMPLETED -> scheme.secondary
         DownloadPhase.FAILED -> scheme.error
         DownloadPhase.PAUSED -> scheme.tertiary
         else -> scheme.primary
@@ -472,7 +509,7 @@ private fun DownloadProgressCard(
                         }
                     }
                     IconButton(
-                        onClick = if (state.phase == DownloadPhase.COMPLETED) onDismiss else onCancel,
+                        onClick = if (state.phase == DownloadPhase.FAILED) onDismiss else onCancel,
                         modifier = Modifier.testTag("download_cancel_button")
                     ) {
                         Icon(
@@ -531,11 +568,17 @@ private fun DownloadProgressCard(
 private fun ContainerCard(
     container: ContainerConfig,
     isActive: Boolean,
+    unpackState: UnpackState?,
+    anyUnpacking: Boolean,
+    onUnpack: () -> Unit,
     onBoot: () -> Unit,
     onStop: () -> Unit,
     onDelete: () -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
+    val isUnpackingThis = unpackState?.isUnpacking == true
+    val hasOtaFile = container.firmwareFilePath.isNotBlank()
+
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = scheme.surfaceVariant),
@@ -543,7 +586,12 @@ private fun ContainerCard(
             .fillMaxWidth()
             .border(
                 width = 1.dp,
-                color = if (isActive) scheme.secondary else scheme.outline,
+                color = when {
+                    isActive -> scheme.secondary
+                    isUnpackingThis -> scheme.primary
+                    container.hasGuestInit -> scheme.secondary.copy(alpha = 0.6f)
+                    else -> scheme.outline
+                },
                 shape = RoundedCornerShape(18.dp)
             )
             .testTag("container_card_${container.id}")
@@ -571,6 +619,7 @@ private fun ContainerCard(
                 }
                 IconButton(
                     onClick = onDelete,
+                    enabled = !isUnpackingThis,
                     modifier = Modifier.testTag("delete_container_${container.id}")
                 ) {
                     Icon(
@@ -582,7 +631,7 @@ private fun ContainerCard(
             }
 
             Text(
-                text = "Source: ${container.firmwareSource}",
+                text = "Archive: ${container.firmwareSource}",
                 style = MaterialTheme.typography.bodySmall,
                 color = scheme.primary
             )
@@ -595,12 +644,30 @@ private fun ContainerCard(
                     Icons.Outlined.Memory,
                     contentDescription = null,
                     modifier = Modifier.size(16.dp),
-                    tint = scheme.secondary
+                    tint = if (container.hasGuestInit) scheme.secondary else scheme.tertiary
                 )
                 Text(
-                    text = "${container.binderDomains} Binder domains (SG) • guest init: ${if (container.hasGuestInit) "ready" else "staged overlay"}",
+                    text = when {
+                        isUnpackingThis -> unpackState.stage.ifBlank { "Unpacking ColorOS 17..." }
+                        container.hasGuestInit -> "Rootfs unpacked • /system/bin/init ready • ${container.patchedSyscallCount} svc #0 patched"
+                        hasOtaFile -> "OTA downloaded • Tap Unpack Firmware to extract /system/bin/init"
+                        else -> "${container.binderDomains} Binder domains • No OTA archive attached"
+                    },
                     style = MaterialTheme.typography.labelSmall,
-                    color = scheme.onSurfaceVariant
+                    color = if (container.hasGuestInit) scheme.secondary else scheme.onSurfaceVariant
+                )
+            }
+
+            if (isUnpackingThis) {
+                LinearProgressIndicator(
+                    progress = { unpackState.progress },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else if (unpackState?.error != null) {
+                Text(
+                    text = unpackState.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.error
                 )
             }
 
@@ -627,75 +694,55 @@ private fun ContainerCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Button(
-                    onClick = onBoot,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("boot_container_${container.id}")
-                ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (isActive) "Open Live Display" else stringResource(R.string.action_boot_container))
-                }
-                if (isActive) {
-                    OutlinedButton(
-                        onClick = onStop,
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.error),
-                        modifier = Modifier.testTag("stop_container_${container.id}")
+                if (!container.hasGuestInit && hasOtaFile) {
+                    Button(
+                        onClick = onUnpack,
+                        enabled = !anyUnpacking,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("unpack_container_${container.id}")
                     ) {
-                        Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.Unarchive, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isUnpackingThis) "Unpacking..." else stringResource(R.string.action_unpack_firmware),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onBoot,
+                        enabled = !isUnpackingThis,
+                        modifier = Modifier.testTag("boot_container_${container.id}")
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Stop")
+                        Text(if (isActive) "Display" else "Test")
+                    }
+                } else {
+                    Button(
+                        onClick = onBoot,
+                        enabled = !isUnpackingThis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("boot_container_${container.id}")
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (isActive) "Open Live Display" else stringResource(R.string.action_boot_container))
+                    }
+                    if (isActive) {
+                        OutlinedButton(
+                            onClick = onStop,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.error),
+                            modifier = Modifier.testTag("stop_container_${container.id}")
+                        ) {
+                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Stop")
+                        }
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun OtaSummaryCard(ota: OtaInspectionResult) {
-    val scheme = MaterialTheme.colorScheme
-    Card(
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (ota.error == null) scheme.secondaryContainer.copy(alpha = 0.4f)
-            else scheme.errorContainer.copy(alpha = 0.45f)
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(
-                1.dp,
-                if (ota.error == null) scheme.secondary else scheme.error,
-                RoundedCornerShape(16.dp)
-            )
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Text(
-                text = if (ota.isColorOsLikely) "COLOROS 17 FIRMWARE DETECTED" else "FIRMWARE IMAGE INSPECTED",
-                style = MaterialTheme.typography.labelMedium,
-                color = if (ota.error == null) scheme.secondary else scheme.error
-            )
-            Text(
-                text = "${ota.fileName} • ${ota.formatLabel}",
-                style = MaterialTheme.typography.titleSmall,
-                color = scheme.onSurface
-            )
-            if (ota.error != null) {
-                Text(
-                    text = ota.error,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = scheme.error
-                )
-            } else {
-                Text(
-                    text = "Partitions (${ota.partitions.size}): ${ota.partitions.take(10).joinToString(", ")}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = scheme.onSurfaceVariant
-                )
             }
         }
     }

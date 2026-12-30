@@ -13,7 +13,10 @@
     <string name="action_scan_bionic">Scan Bionic libc</string>
     <string name="action_refresh">Refresh</string>
     <string name="action_clear_logs">Clear</string>
-    <string name="action_export_logs">Export ZIP</string>
+    <string name="action_copy_logs">Copy</string>
+    <string name="action_share_logs">Share</string>
+    <string name="action_save_logs">Save</string>
+    <string name="action_unpack_firmware">Unpack Firmware</string>
     <string name="action_back">Back</string>
     <string name="action_delete">Delete container</string>
     <string name="action_check_oplus_ota">Query OPLUS Server</string>

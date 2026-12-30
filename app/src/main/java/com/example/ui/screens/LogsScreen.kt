@@ -16,13 +16,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.SaveAlt
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -31,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.LogChannel
@@ -44,8 +50,10 @@ fun LogsScreen(
     logs: List<LogEntry>,
     selectedChannel: LogChannel?,
     onSelectChannel: (LogChannel?) -> Unit,
-    onClear: () -> Unit,
-    onExport: () -> Unit
+    onCopyLogs: () -> Unit,
+    onShareLogs: () -> Unit,
+    onSaveLogs: () -> Unit,
+    onClear: () -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
     val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
@@ -65,7 +73,7 @@ fun LogsScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "RUNTIME DIAGNOSTICS",
                     style = MaterialTheme.typography.labelMedium,
@@ -77,27 +85,64 @@ fun LogsScreen(
                     color = scheme.onBackground
                 )
             }
-            Row {
-                IconButton(
-                    onClick = onExport,
-                    modifier = Modifier.testTag("export_logs_button")
-                ) {
-                    Icon(
-                        Icons.Default.Archive,
-                        contentDescription = stringResource(R.string.action_export_logs),
-                        tint = scheme.primary
-                    )
-                }
-                IconButton(
-                    onClick = onClear,
-                    modifier = Modifier.testTag("clear_logs_button")
-                ) {
-                    Icon(
-                        Icons.Default.DeleteSweep,
-                        contentDescription = stringResource(R.string.action_clear_logs),
-                        tint = scheme.onSurfaceVariant
-                    )
-                }
+            IconButton(
+                onClick = onClear,
+                modifier = Modifier.testTag("clear_logs_button")
+            ) {
+                Icon(
+                    Icons.Default.DeleteSweep,
+                    contentDescription = stringResource(R.string.action_clear_logs),
+                    tint = scheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // Direct 1-tap Copy / Share / Save to Files actions so logs are easy to read and send
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilledTonalButton(
+                onClick = onCopyLogs,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("copy_logs_button")
+            ) {
+                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.action_copy_logs),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            FilledTonalButton(
+                onClick = onShareLogs,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("share_logs_button")
+            ) {
+                Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.action_share_logs),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            OutlinedButton(
+                onClick = onSaveLogs,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("save_logs_button")
+            ) {
+                Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.action_save_logs),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
 
@@ -145,39 +190,41 @@ fun LogsScreen(
                     )
                 }
             } else {
-                LazyColumn(
-                    contentPadding = PaddingValues(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(filtered) { entry ->
-                        val badgeColor = when {
-                            entry.isError -> scheme.error
-                            entry.channel == LogChannel.GPU_HOST -> scheme.secondary
-                            entry.channel == LogChannel.BINDER -> scheme.tertiary
-                            else -> scheme.primary
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            Text(
-                                text = fmt.format(Date(entry.timestampMs)),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = scheme.onSurfaceVariant
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "[${entry.channel.tag}]",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = badgeColor
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = entry.message,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (entry.isError) scheme.error else scheme.onSurface,
-                                modifier = Modifier.weight(1f)
-                            )
+                SelectionContainer {
+                    LazyColumn(
+                        contentPadding = PaddingValues(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(filtered) { entry ->
+                            val badgeColor = when {
+                                entry.isError -> scheme.error
+                                entry.channel == LogChannel.GPU_HOST -> scheme.secondary
+                                entry.channel == LogChannel.BINDER -> scheme.tertiary
+                                else -> scheme.primary
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Text(
+                                    text = fmt.format(Date(entry.timestampMs)),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = scheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "[${entry.channel.tag}]",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = badgeColor
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = entry.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (entry.isError) scheme.error else scheme.onSurface,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
                         }
                     }
                 }

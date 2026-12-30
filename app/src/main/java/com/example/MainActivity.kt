@@ -1,5 +1,8 @@
 package com.example
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -46,6 +49,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.core.ContainerConfig
 import com.example.ui.ColorBoxViewModel
@@ -79,8 +83,9 @@ private fun ColorBoxApp(viewModel: ColorBoxViewModel) {
     val containers by viewModel.containers.collectAsStateWithLifecycle()
     val runtimeStatus by viewModel.runtimeStatus.collectAsStateWithLifecycle()
     val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
+    val unpackState by viewModel.unpackState.collectAsStateWithLifecycle()
     val logs by viewModel.logs.collectAsStateWithLifecycle()
-    val lastOta by viewModel.lastOta.collectAsStateWithLifecycle()
+    val lastOtaError by viewModel.lastOtaError.collectAsStateWithLifecycle()
     val otaQueryResult by viewModel.otaQueryResult.collectAsStateWithLifecycle()
     val isQueryingOta by viewModel.isQueryingOta.collectAsStateWithLifecycle()
     val lastPatchScan by viewModel.lastPatchScan.collectAsStateWithLifecycle()
@@ -103,6 +108,14 @@ private fun ColorBoxApp(viewModel: ColorBoxViewModel) {
     ) { uri ->
         if (uri != null) {
             viewModel.importFirmware(uri)
+        }
+    }
+
+    val saveLogsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.saveLogsToUri(uri)
         }
     }
 
@@ -200,7 +213,8 @@ private fun ColorBoxApp(viewModel: ColorBoxViewModel) {
                                 containers = containers,
                                 runtimeStatus = runtimeStatus,
                                 downloadState = downloadState,
-                                lastOta = lastOta,
+                                unpackState = unpackState,
+                                lastOtaError = lastOtaError,
                                 otaQueryResult = otaQueryResult,
                                 isQueryingOta = isQueryingOta,
                                 onSelectGpuMode = { viewModel.setGpuMode(it) },
@@ -217,8 +231,10 @@ private fun ColorBoxApp(viewModel: ColorBoxViewModel) {
                                 onResumeDownload = { viewModel.resumeDownload() },
                                 onCancelDownload = { viewModel.cancelDownload() },
                                 onDismissDownloadCard = { viewModel.dismissCompletedDownload() },
+                                onDismissOtaError = { viewModel.clearOtaError() },
                                 onImportOta = { otaPicker.launch(arrayOf("*/*")) },
                                 onCreateSandbox = { name, profile -> viewModel.createContainer(name, profile) },
+                                onUnpackContainer = { viewModel.unpackContainer(it) },
                                 onBootContainer = { launchDisplayFor(it) },
                                 onStopContainer = { viewModel.stopContainer() },
                                 onDeleteContainer = { viewModel.deleteContainer(it) }
@@ -245,8 +261,38 @@ private fun ColorBoxApp(viewModel: ColorBoxViewModel) {
                                 logs = logs,
                                 selectedChannel = logFilter,
                                 onSelectChannel = { viewModel.setLogFilter(it) },
-                                onClear = { viewModel.clearLogs() },
-                                onExport = { viewModel.exportLogs() }
+                                onCopyLogs = {
+                                    val text = viewModel.buildDiagnosticReportText()
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("ColorBox Logs", text))
+                                    viewModel.showToast("Copied full diagnostic logs to clipboard")
+                                },
+                                onShareLogs = {
+                                    viewModel.shareLogs { file ->
+                                        runCatching {
+                                            val uri = FileProvider.getUriForFile(
+                                                context,
+                                                "${context.packageName}.fileprovider",
+                                                file
+                                            )
+                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(Intent.EXTRA_STREAM, uri)
+                                                putExtra(Intent.EXTRA_SUBJECT, "ColorBox Diagnostic Logs")
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(
+                                                Intent.createChooser(shareIntent, "Share ColorBox Logs")
+                                            )
+                                        }.onFailure { ex ->
+                                            viewModel.showToast("Share failed: ${ex.message}")
+                                        }
+                                    }
+                                },
+                                onSaveLogs = {
+                                    saveLogsLauncher.launch("colorbox_logs_${System.currentTimeMillis()}.txt")
+                                },
+                                onClear = { viewModel.clearLogs() }
                             )
                         }
 

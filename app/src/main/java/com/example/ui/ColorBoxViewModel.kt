@@ -19,12 +19,15 @@ import com.example.core.OtaQueryResult
 import com.example.core.PatchScanResult
 import com.example.core.ResolvedOtaPackage
 import com.example.core.RuntimeProcessStatus
+import com.example.core.UnpackState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 enum class ConsoleTab {
     CONTAINERS,
@@ -39,6 +42,7 @@ class ColorBoxViewModel(application: Application) : AndroidViewModel(application
 
     val containers: StateFlow<List<ContainerConfig>> = manager.containers
     val runtimeStatus: StateFlow<RuntimeProcessStatus> = manager.status
+    val unpackState: StateFlow<UnpackState> = manager.unpackState
     val logs: StateFlow<List<LogEntry>> = manager.logs
     val downloadState: StateFlow<DownloadState> = manager.downloadState
 
@@ -51,8 +55,8 @@ class ColorBoxViewModel(application: Application) : AndroidViewModel(application
     private val _selectedTab = MutableStateFlow(ConsoleTab.CONTAINERS)
     val selectedTab: StateFlow<ConsoleTab> = _selectedTab.asStateFlow()
 
-    private val _lastOta = MutableStateFlow<OtaInspectionResult?>(null)
-    val lastOta: StateFlow<OtaInspectionResult?> = _lastOta.asStateFlow()
+    private val _lastOtaError = MutableStateFlow<String?>(null)
+    val lastOtaError: StateFlow<String?> = _lastOtaError.asStateFlow()
 
     private val _otaQueryResult = MutableStateFlow<OtaQueryResult?>(null)
     val otaQueryResult: StateFlow<OtaQueryResult?> = _otaQueryResult.asStateFlow()
@@ -73,6 +77,7 @@ class ColorBoxViewModel(application: Application) : AndroidViewModel(application
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
     private var activeDownloadJob: Job? = null
+    private var activeUnpackJob: Job? = null
     private var lastDownloadParams: DownloadRequest? = null
 
     private data class DownloadRequest(
@@ -105,40 +110,56 @@ class ColorBoxViewModel(application: Application) : AndroidViewModel(application
         _toastMessage.value = null
     }
 
-    fun clearOtaQuery() {
-        _otaQueryResult.value = null
+    fun showToast(message: String) {
+        _toastMessage.value = message
+    }
+
+    fun clearOtaError() {
+        _lastOtaError.value = null
     }
 
     fun refreshAll() {
         viewModelScope.launch(Dispatchers.IO) {
             val probe = NativeBridge.probeHardware(getApplication())
             _telemetry.value = probe
-            // Automatically select Emulator CPU Mode on x86_64/SwiftShader emulators without Mali Vulkan
             if (probe.isLikelyEmulator || !probe.vulkanAvailable) {
                 _gpuMode.value = BootGpuMode.EMULATOR_CPU_FALLBACK
             }
             manager.probeNativeBinaries()
-            if (manager.containers.value.isEmpty()) {
-                manager.createContainer(
-                    name = "ColorOS 17 (Pixel 9 Path A)",
-                    profile = "ColorOS 17 / Android 17 • ${_gpuMode.value.shortLabel}",
-                    gpuMode = _gpuMode.value
-                )
-            }
+            manager.reconcileDownloadsAndCleanup(_gpuMode.value)
         }
     }
 
     fun createContainer(name: String, profile: String) {
         viewModelScope.launch {
-            _busyMessage.value = "Staging ColorOS 17 rootfs & overlays..."
+            _busyMessage.value = "Staging ColorOS 17 container..."
             val c = manager.createContainer(
                 name = name.ifBlank { "ColorOS 17 Container" },
                 profile = profile,
-                otaResult = _lastOta.value,
                 gpuMode = _gpuMode.value
             )
             _busyMessage.value = null
             _toastMessage.value = "Staged ${c.name}"
+        }
+    }
+
+    fun unpackContainer(container: ContainerConfig) {
+        if (unpackState.value.isUnpacking) {
+            _toastMessage.value = "Already unpacking firmware — please wait"
+            return
+        }
+        activeUnpackJob?.cancel()
+        activeUnpackJob = viewModelScope.launch {
+            val summary = manager.unpackContainerFirmware(container, _gpuMode.value)
+            _toastMessage.value = if (summary.ok) {
+                if (summary.hasGuestInit) {
+                    "Unpacked ${container.name} — ready to boot!"
+                } else {
+                    summary.message
+                }
+            } else {
+                summary.message
+            }
         }
     }
 
@@ -250,11 +271,13 @@ class ColorBoxViewModel(application: Application) : AndroidViewModel(application
                 refreshUrl = req.refresh
             )
             if (downloadedFile != null && downloadedFile.exists()) {
-                _busyMessage.value = "Inspecting & staging downloaded OTA..."
+                // Clear completed download banner so firmware is shown only once on its container card
+                manager.downloader.resetState()
+                _busyMessage.value = "Inspecting downloaded OTA..."
                 val inspected = manager.inspectDownloadedFile(downloadedFile)
-                _lastOta.value = inspected
+                _lastOtaError.value = inspected.error
                 val containerName = downloadedFile.name.substringBeforeLast('.').take(28)
-                manager.createContainer(
+                val container = manager.createContainer(
                     name = containerName,
                     profile = req.profileLabel,
                     otaResult = inspected,
@@ -262,7 +285,10 @@ class ColorBoxViewModel(application: Application) : AndroidViewModel(application
                     gpuMode = _gpuMode.value
                 )
                 _busyMessage.value = null
-                _toastMessage.value = "Downloaded & staged ${downloadedFile.name} (${inspected.partitions.size} partitions)"
+                // Automatically unpack payload.bin + EROFS into the container rootfs
+                if (inspected.error == null && !container.hasGuestInit) {
+                    unpackContainer(container)
+                }
             }
         }
     }
@@ -271,11 +297,12 @@ class ColorBoxViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _busyMessage.value = "Inspecting OTA / payload.bin..."
             val res = manager.inspectImportedFirmware(uri)
-            _lastOta.value = res
             _busyMessage.value = null
             if (res.error != null) {
+                _lastOtaError.value = res.error
                 _toastMessage.value = "Import error: ${res.error}"
             } else {
+                _lastOtaError.value = null
                 val label = if (res.isColorOsLikely) "ColorOS 17 OTA" else res.formatLabel
                 manager.createContainer(
                     name = res.fileName.substringBeforeLast('.').take(28),
@@ -348,16 +375,34 @@ class ColorBoxViewModel(application: Application) : AndroidViewModel(application
         manager.clearLogs()
     }
 
-    fun exportLogs() {
+    fun buildDiagnosticReportText(): String = manager.buildDiagnosticReportText(_telemetry.value)
+
+    fun shareLogs(onFileReady: (File) -> Unit) {
         viewModelScope.launch {
-            val zip = manager.exportLogsZip()
-            _toastMessage.value = "Saved ${zip.name} in app cache"
+            val file = manager.writeDiagnosticReportFile(_telemetry.value)
+            onFileReady(file)
+        }
+    }
+
+    fun saveLogsToUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val text = manager.buildDiagnosticReportText(_telemetry.value)
+            val ok = runCatching {
+                getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(text.toByteArray(Charsets.UTF_8))
+                }
+                true
+            }.getOrDefault(false)
+            withContext(Dispatchers.Main) {
+                _toastMessage.value = if (ok) "Saved diagnostic logs" else "Failed to save logs"
+            }
         }
     }
 
     override fun onCleared() {
         super.onCleared()
         activeDownloadJob?.cancel()
+        activeUnpackJob?.cancel()
         viewModelScope.launch(Dispatchers.IO) {
             manager.stopActiveContainer()
         }

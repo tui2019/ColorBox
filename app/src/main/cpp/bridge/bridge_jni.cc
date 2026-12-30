@@ -27,6 +27,16 @@ uint64_t render_path_a_frame(ANativeWindow* win, int width, int height,
                              int frame_idx, const char* gpu_sock_path,
                              bool& out_gpu_host_ack);
 
+struct ErofsUnpackReport {
+    bool ok = false;
+    int files = 0;
+    int dirs = 0;
+    int symlinks = 0;
+    int errors = 0;
+    std::string message;
+};
+ErofsUnpackReport unpack_erofs_image(const char* img_path, const char* dest_dir);
+
 } // namespace cos_bridge
 
 static std::string json_escape(const char* s) {
@@ -121,6 +131,29 @@ Java_com_example_core_NativeBridge_nativeRenderPathAFrame(
         env->SetBooleanArrayRegion(outAck, 0, 1, &val);
     }
     return (jlong)ns;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_core_NativeBridge_nativeUnpackErofsImage(
+    JNIEnv* env, jclass, jstring imgPath, jstring destDir) {
+    const char* img = imgPath ? env->GetStringUTFChars(imgPath, nullptr) : nullptr;
+    const char* dst = destDir ? env->GetStringUTFChars(destDir, nullptr) : nullptr;
+
+    auto rep = cos_bridge::unpack_erofs_image(img, dst);
+
+    if (img) env->ReleaseStringUTFChars(imgPath, img);
+    if (dst) env->ReleaseStringUTFChars(destDir, dst);
+
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "{\"ok\":%s,\"files\":%d,\"dirs\":%d,\"symlinks\":%d,\"errors\":%d,\"message\":\"%s\"}",
+             rep.ok ? "true" : "false",
+             rep.files,
+             rep.dirs,
+             rep.symlinks,
+             rep.errors,
+             json_escape(rep.message.c_str()).c_str());
+    return env->NewStringUTF(buf);
 }
 
 } // extern "C"

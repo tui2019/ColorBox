@@ -18,17 +18,18 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
-import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
 
 /**
  * Orchestrates ColorOS 17 / Android 17 containers, Path A out-of-process
  * Mali Vulkan GPU host (`libcos_gpuhost.so`), Emulator CPU software boot mode,
  * freestanding ARM64 runtime (`libcos_runtime.so`), OTA firmware downloading,
- * Bionic ELF syscall patching, and live boot telemetry logs.
+ * CrAU v2 + EROFS rootfs unpacking, Bionic ELF syscall patching, and shareable
+ * diagnostic logs.
  */
 class ContainerManager(private val context: Context) {
 
@@ -42,6 +43,9 @@ class ContainerManager(private val context: Context) {
 
     private val _status = MutableStateFlow(RuntimeProcessStatus())
     val status: StateFlow<RuntimeProcessStatus> = _status.asStateFlow()
+
+    private val _unpackState = MutableStateFlow(UnpackState())
+    val unpackState: StateFlow<UnpackState> = _unpackState.asStateFlow()
 
     private val _logs = MutableStateFlow<List<LogEntry>>(emptyList())
     val logs: StateFlow<List<LogEntry>> = _logs.asStateFlow()
@@ -91,10 +95,80 @@ class ContainerManager(private val context: Context) {
     fun loadContainers() {
         val list = containersRoot.listFiles()
             ?.filter { it.isDirectory }
-            ?.mapNotNull { dir -> readConfig(File(dir, "container.json")) }
+            ?.mapNotNull { dir ->
+                val cfg = readConfig(File(dir, "container.json")) ?: return@mapNotNull null
+                val actualInit = locateGuestInit(File(cfg.rootDir)) != null
+                if (actualInit != cfg.hasGuestInit) {
+                    val updated = cfg.copy(hasGuestInit = actualInit)
+                    writeConfig(File(dir, "container.json"), updated)
+                    updated
+                } else {
+                    cfg
+                }
+            }
             ?.sortedByDescending { it.createdAtMs }
             ?: emptyList()
         _containers.value = list
+    }
+
+    /**
+     * Reconciles already-downloaded OTA files in `filesDir/downloads/` with staged
+     * containers and prunes legacy empty placeholder containers so users upgrading
+     * the APK keep their multi-GB downloads without seeing duplicate containers.
+     */
+    suspend fun reconcileDownloadsAndCleanup(defaultGpuMode: BootGpuMode) = withContext(Dispatchers.IO) {
+        loadContainers()
+
+        // 1. Remove legacy empty placeholder containers ("ColorOS 17 (Pixel 9 Path A)" with no firmware)
+        val existing = _containers.value
+        val downloadedFiles = downloadsRoot.listFiles()
+            ?.filter { it.isFile && !it.name.endsWith(".part") && it.length() > 1_000_000L }
+            ?.sortedByDescending { it.lastModified() }
+            ?: emptyList()
+
+        val placeholders = existing.filter { c ->
+            c.firmwareFilePath.isBlank() &&
+                !c.hasGuestInit &&
+                (c.firmwareSource.startsWith("Staged ColorOS 17") || c.name == "ColorOS 17 (Pixel 9 Path A)")
+        }
+        if (placeholders.isNotEmpty() && (existing.size > placeholders.size || downloadedFiles.isNotEmpty())) {
+            placeholders.forEach { ph ->
+                File(containersRoot, ph.id).deleteRecursively()
+                appendLog(LogChannel.FIRMWARE, "Removed empty placeholder container '${ph.name}'")
+            }
+            loadContainers()
+        }
+
+        // 2. Ensure containers whose firmwareFilePath matches a downloaded file stay linked,
+        //    and if a downloaded OTA exists with no container pointing to it, create one cleanly.
+        val current = _containers.value
+        for (ota in downloadedFiles) {
+            val linked = current.any {
+                it.firmwareFilePath == ota.absolutePath || it.firmwareSource == ota.name
+            }
+            if (!linked) {
+                appendLog(
+                    LogChannel.FIRMWARE,
+                    "Discovered existing downloaded OTA: ${ota.name} (${FirmwareDownloader.formatBytes(ota.length())})"
+                )
+                val inspected = inspectDownloadedFile(ota)
+                createContainer(
+                    name = ota.name.substringBeforeLast('.').take(28),
+                    profile = "${if (inspected.isColorOsLikely) "ColorOS 17" else inspected.formatLabel} • ${defaultGpuMode.shortLabel}",
+                    otaResult = inspected,
+                    firmwareFile = ota,
+                    gpuMode = defaultGpuMode
+                )
+            } else {
+                // Backfill missing firmwareFilePath if matched only by filename
+                current.filter { it.firmwareSource == ota.name && it.firmwareFilePath.isBlank() }
+                    .forEach { c ->
+                        val dir = File(containersRoot, c.id)
+                        writeConfig(File(dir, "container.json"), c.copy(firmwareFilePath = ota.absolutePath))
+                    }
+            }
+        }
+        loadContainers()
     }
 
     suspend fun probeNativeBinaries() = withContext(Dispatchers.IO) {
@@ -117,72 +191,61 @@ class ContainerManager(private val context: Context) {
         firmwareFile: File? = null,
         gpuMode: BootGpuMode = BootGpuMode.PATH_A_MALI_VULKAN
     ): ContainerConfig = withContext(Dispatchers.IO) {
+        // Deduplicate: if a container already exists for this exact firmwareFile, update it in place
+        if (firmwareFile != null) {
+            val existing = _containers.value.firstOrNull {
+                it.firmwareFilePath == firmwareFile.absolutePath || it.firmwareSource == firmwareFile.name
+            }
+            if (existing != null) {
+                val root = File(existing.rootDir)
+                injectColorBoxOverlays(root, gpuMode)
+                val updated = existing.copy(
+                    name = name,
+                    profile = profile,
+                    firmwareSource = otaResult?.fileName ?: firmwareFile.name,
+                    firmwareFilePath = firmwareFile.absolutePath,
+                    partitionsDetected = otaResult?.partitions?.ifEmpty { existing.partitionsDetected }
+                        ?: existing.partitionsDetected,
+                    gpuMode = gpuMode.label,
+                    hasGuestInit = locateGuestInit(root) != null
+                )
+                writeConfig(File(File(containersRoot, existing.id), "container.json"), updated)
+                loadContainers()
+                return@withContext updated
+            }
+        }
+
+        // Remove any legacy empty placeholder once a real firmware container is added
+        if (firmwareFile != null || otaResult != null) {
+            _containers.value.filter {
+                it.firmwareFilePath.isBlank() &&
+                    !it.hasGuestInit &&
+                    (it.firmwareSource.startsWith("Staged ColorOS 17") || it.name == "ColorOS 17 (Pixel 9 Path A)")
+            }.forEach { ph ->
+                File(containersRoot, ph.id).deleteRecursively()
+            }
+        }
+
         val id = UUID.randomUUID().toString().take(8)
         val dir = File(containersRoot, id)
         val root = File(dir, "root")
         val runDir = File(dir, "run")
         val logDir = File(dir, "logs")
 
-        val dirs = listOf(
-            "system/bin",
-            "system/lib64",
-            "system_ext/etc",
-            "product/etc",
-            "vendor/lib64/hw",
-            "vendor/lib64/egl",
-            "vendor/etc/init",
-            "vendor/etc/vintf",
-            "odm/etc",
-            "my_product/etc",
-            "my_stock/etc",
-            "my_region/etc",
-            "apex/com.android.runtime/lib64/bionic",
-            "apex/com.android.art/lib64",
-            "data/local/tmp",
-            "dev/binderfs",
-            "proc",
-            "sys/fs/selinux"
-        )
-        dirs.forEach { File(root, it).mkdirs() }
+        ensureBaseRootfsDirs(root)
         runDir.mkdirs()
         logDir.mkdirs()
 
-        // Extract any unpacked rootfs/metadata entries if a downloaded ZIP was supplied
-        var extractedCount = 0
+        // Extract any top-level staging entries from ZIP (metadata/plain rootfs)
         if (firmwareFile != null && firmwareFile.exists() && firmwareFile.name.endsWith(".zip", ignoreCase = true)) {
-            extractedCount = OtaPayloadInspector.extractStagingEntriesFromZip(firmwareFile, root)
+            val extractedCount = OtaPayloadInspector.extractStagingEntriesFromZip(firmwareFile, root)
             if (extractedCount > 0) {
-                appendLog(LogChannel.FIRMWARE, "Extracted $extractedCount staging/rootfs files from ${firmwareFile.name}")
+                appendLog(LogChannel.FIRMWARE, "Extracted $extractedCount staging files from ${firmwareFile.name}")
             }
         }
 
-        // Inject ColorBox Path A GPU & Zero-Copy Display HAL overlays
-        stageOverlayFile(venusIcdLib(), File(root, "vendor/lib64/hw/vulkan.cos.so"))
-        stageOverlayFile(grallocLib(), File(root, "vendor/lib64/hw/gralloc.cos.so"))
-        stageOverlayFile(hwcLib(), File(root, "vendor/lib64/hw/hwc3.cos.so"))
+        injectColorBoxOverlays(root, gpuMode)
 
-        writeInitOverlay(root, gpuMode)
-
-        File(root, "vendor/etc/vintf/manifest_colorbox.xml").writeText(
-            """
-            <manifest version="1.0" type="device">
-                <hal format="aidl">
-                    <name>android.hardware.graphics.allocator</name>
-                    <fqname>IAllocator/default</fqname>
-                </hal>
-                <hal format="aidl">
-                    <name>android.hardware.graphics.composer3</name>
-                    <fqname>IComposer/default</fqname>
-                </hal>
-                <hal format="aidl">
-                    <name>android.hardware.security.keymint</name>
-                    <fqname>IKeyMintDevice/default</fqname>
-                </hal>
-            </manifest>
-            """.trimIndent() + "\n"
-        )
-
-        // Automatically patch guest Bionic linker64 / libc.so svc #0 fast-path sites if extracted
         val patchedSites = patchGuestBionicInRoot(root)
         val hasInit = locateGuestInit(root) != null
 
@@ -206,9 +269,162 @@ class ContainerManager(private val context: Context) {
         loadContainers()
         appendLog(
             LogChannel.FIRMWARE,
-            "Staged container '$name' ($id): overlays injected, guestInit=${if (hasInit) "present" else "pending payload unpack"}, patchedSvc=$patchedSites"
+            "Staged container '$name' ($id): overlays injected, guestInit=${if (hasInit) "present" else "ready to unpack"}, patchedSvc=$patchedSites"
         )
         config
+    }
+
+    /**
+     * Unpacks the container's downloaded ColorOS 17 / Android 17 OTA (`CrAU v2` `payload.bin`
+     * + EROFS partitions + `com.android.runtime.apex`), re-applies Path A Mali overlays,
+     * and patches guest Bionic ARM64 `svc #0` fast-path sites.
+     */
+    suspend fun unpackContainerFirmware(
+        container: ContainerConfig,
+        gpuMode: BootGpuMode
+    ): OtaPayloadExtractor.UnpackSummary = withContext(Dispatchers.IO) {
+        val otaFile = resolveFirmwareFileFor(container)
+        if (otaFile == null || !otaFile.exists()) {
+            val msg = "No downloaded OTA archive linked to '${container.name}'. Download or import a ColorOS 17 OTA first."
+            _unpackState.value = UnpackState(containerId = container.id, isUnpacking = false, error = msg)
+            appendLog(LogChannel.FIRMWARE, msg, isError = true)
+            return@withContext OtaPayloadExtractor.UnpackSummary(false, message = msg)
+        }
+
+        val root = File(container.rootDir)
+        val containerDir = root.parentFile ?: File(containersRoot, container.id)
+        val workDir = File(containerDir, "unpack_tmp").apply { mkdirs() }
+
+        _unpackState.value = UnpackState(
+            containerId = container.id,
+            isUnpacking = true,
+            stage = "Inspecting CrAU v2 payload.bin...",
+            progress = 0.02f
+        )
+
+        val summary = try {
+            val res = OtaPayloadExtractor.unpackOtaToRootfs(
+                otaFile = otaFile,
+                destRoot = root,
+                workDir = workDir,
+                onStatus = { stage, prog ->
+                    _unpackState.value = UnpackState(
+                        containerId = container.id,
+                        isUnpacking = true,
+                        stage = stage,
+                        progress = prog.coerceIn(0f, 0.96f)
+                    )
+                },
+                onLog = { msg, err -> appendLog(LogChannel.FIRMWARE, msg, isError = err) }
+            )
+
+            // Re-apply ColorBox Path A GPU/HWC/Gralloc overlays over extracted vendor partition
+            _unpackState.value = UnpackState(
+                containerId = container.id,
+                isUnpacking = true,
+                stage = "Injecting Path A Mali overlays & patching Bionic svc #0...",
+                progress = 0.97f
+            )
+            ensureBaseRootfsDirs(root)
+            injectColorBoxOverlays(root, gpuMode)
+            val patched = patchGuestBionicInRoot(root)
+            val hasInit = locateGuestInit(root) != null
+
+            val updated = container.copy(
+                firmwareFilePath = otaFile.absolutePath,
+                hasGuestInit = hasInit,
+                patchedSyscallCount = patched
+            )
+            writeConfig(File(containerDir, "container.json"), updated)
+            loadContainers()
+
+            appendLog(
+                LogChannel.FIRMWARE,
+                "Container '${container.name}' unpack finished: ${res.message}, patchedSvc=$patched",
+                isError = !res.ok
+            )
+            res.copy(hasGuestInit = hasInit)
+        } catch (ex: Exception) {
+            val err = "Unpack failed: ${ex.message}"
+            appendLog(LogChannel.FIRMWARE, err, isError = true)
+            OtaPayloadExtractor.UnpackSummary(false, message = err)
+        } finally {
+            workDir.deleteRecursively()
+        }
+
+        _unpackState.value = UnpackState(
+            containerId = container.id,
+            isUnpacking = false,
+            stage = summary.message,
+            progress = if (summary.ok) 1f else 0f,
+            error = if (summary.ok) null else summary.message
+        )
+        summary
+    }
+
+    private fun resolveFirmwareFileFor(container: ContainerConfig): File? {
+        if (container.firmwareFilePath.isNotBlank()) {
+            val f = File(container.firmwareFilePath)
+            if (f.exists()) return f
+        }
+        if (container.firmwareSource.isNotBlank()) {
+            val byName = File(downloadsRoot, container.firmwareSource)
+            if (byName.exists()) return byName
+        }
+        return downloadsRoot.listFiles()
+            ?.firstOrNull { it.isFile && !it.name.endsWith(".part") && it.length() > 1_000_000L }
+    }
+
+    private fun ensureBaseRootfsDirs(root: File) {
+        val dirs = listOf(
+            "system/bin",
+            "system/lib64",
+            "system_ext/etc",
+            "product/etc",
+            "vendor/lib64/hw",
+            "vendor/lib64/egl",
+            "vendor/etc/init",
+            "vendor/etc/vintf",
+            "odm/etc",
+            "my_product/etc",
+            "my_stock/etc",
+            "my_region/etc",
+            "apex/com.android.runtime/lib64/bionic",
+            "apex/com.android.art/lib64",
+            "data/local/tmp",
+            "dev/binderfs",
+            "proc",
+            "sys/fs/selinux"
+        )
+        dirs.forEach { File(root, it).mkdirs() }
+    }
+
+    private fun injectColorBoxOverlays(root: File, gpuMode: BootGpuMode) {
+        stageOverlayFile(venusIcdLib(), File(root, "vendor/lib64/hw/vulkan.cos.so"))
+        stageOverlayFile(grallocLib(), File(root, "vendor/lib64/hw/gralloc.cos.so"))
+        stageOverlayFile(hwcLib(), File(root, "vendor/lib64/hw/hwc3.cos.so"))
+        writeInitOverlay(root, gpuMode)
+        File(root, "vendor/etc/vintf/manifest_colorbox.xml").apply {
+            parentFile?.mkdirs()
+            writeText(
+                """
+                <manifest version="1.0" type="device">
+                    <hal format="aidl">
+                        <name>android.hardware.graphics.allocator</name>
+                        <fqname>IAllocator/default</fqname>
+                    </hal>
+                    <hal format="aidl">
+                        <name>android.hardware.graphics.composer3</name>
+                        <fqname>IComposer/default</fqname>
+                    </hal>
+                    <hal format="aidl">
+                        <name>android.hardware.security.keymint</name>
+                        <fqname>IKeyMintDevice/default</fqname>
+                    </hal>
+                </manifest>
+                """.trimIndent() + "\n"
+            )
+        }
     }
 
     private fun writeInitOverlay(root: File, gpuMode: BootGpuMode) {
@@ -232,34 +448,43 @@ class ContainerManager(private val context: Context) {
             """.trimIndent()
         }
 
-        File(root, "vendor/etc/init/init.cos.rc").writeText(
-            """
-            # ColorBox ColorOS 17 / Android 17 unrooted container overlay
-            on early-init
-            $graphicsProps
-                setprop ro.surface_flinger.use_color_management true
-                setprop ro.oplus.display.colorbox 1
-                setprop ro.boot.verifiedbootstate green
-                setprop ro.crypto.state unencrypted
-            """.trimIndent() + "\n"
-        )
+        File(root, "vendor/etc/init/init.cos.rc").apply {
+            parentFile?.mkdirs()
+            writeText(
+                """
+                # ColorBox ColorOS 17 / Android 17 unrooted container overlay
+                on early-init
+                $graphicsProps
+                    setprop ro.surface_flinger.use_color_management true
+                    setprop ro.oplus.display.colorbox 1
+                    setprop ro.boot.verifiedbootstate green
+                    setprop ro.crypto.state unencrypted
+                """.trimIndent() + "\n"
+            )
+        }
     }
 
     private fun patchGuestBionicInRoot(root: File): Int {
         val targets = listOf(
             File(root, "apex/com.android.runtime/lib64/bionic/libc.so"),
+            File(root, "system/lib64/bootstrap/libc.so"),
             File(root, "system/lib64/libc.so"),
+            File(root, "system/bin/bootstrap/linker64"),
             File(root, "system/bin/linker64")
         )
         var totalPatched = 0
+        val seenPaths = mutableSetOf<String>()
         for (elf in targets) {
-            if (elf.exists() && elf.canWrite()) {
+            val canon = runCatching { elf.canonicalPath }.getOrNull() ?: continue
+            if (!seenPaths.add(canon)) continue
+            if (elf.exists() && elf.isFile && elf.length() > 4096L) {
+                elf.setWritable(true, true)
                 val res = BionicSyscallPatcher.patchBinary(elf)
                 if (res.patchedApplied > 0) {
                     totalPatched += res.patchedApplied
                     appendLog(
                         LogChannel.RUNTIME,
-                        "Patched ${res.patchedApplied} ARM64 svc #0 fast-path sites in guest ${elf.name}"
+                        "Patched ${res.patchedApplied}/${res.totalSvcSites} ARM64 svc #0 fast-path sites in guest ${elf.relativeTo(root).path}"
                     )
                 }
             }
@@ -284,12 +509,6 @@ class ContainerManager(private val context: Context) {
         appendLog(LogChannel.FIRMWARE, "Deleted container $id")
     }
 
-    /**
-     * Starts container services for either:
-     *  - [BootGpuMode.PATH_A_MALI_VULKAN]: launches out-of-process `libcos_gpuhost.so` on stock Vulkan
-     *  - [BootGpuMode.EMULATOR_CPU_FALLBACK]: skips hardware Vulkan requirement so Android Emulators
-     *    without GPU acceleration can test the runtime daemon, Binder arena, and guest boot path.
-     */
     suspend fun startContainerServices(
         container: ContainerConfig,
         gpuMode: BootGpuMode
@@ -394,7 +613,7 @@ class ContainerManager(private val context: Context) {
                 pb.environment()["COS_CPU_FALLBACK"] = if (gpuMode == BootGpuMode.EMULATOR_CPU_FALLBACK) "1" else "0"
                 val proc = pb.start()
                 guestInitProcess = proc
-                Thread.sleep(150)
+                Thread.sleep(200)
                 guestRunning = proc.isAlive
                 guestLogTailJob = ioScope.launch {
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
@@ -418,8 +637,11 @@ class ContainerManager(private val context: Context) {
             appendBootLine("[abi] Host is $hostAbi (x86_64 emulator): ARM64 guest runtime is in preflight/stub mode")
             appendBootLine("[hint] Use an ARM64 emulator AVD or Pixel 9 Pro to execute ARM64 ColorOS 17 init")
             bootStage = "X86_64 EMULATOR PREFLIGHT"
+        } else if (resolveFirmwareFileFor(container) != null) {
+            appendBootLine("[rootfs] OTA archive downloaded — tap 'Unpack Firmware' on the container card to extract /system/bin/init")
+            bootStage = "AWAITING UNPACK"
         } else {
-            appendBootLine("[rootfs] Ready: overlays staged; download/unpack ColorOS 17 system/bin/init to boot full init")
+            appendBootLine("[rootfs] No ColorOS 17 firmware unpacked yet — download or import an OTA first")
             bootStage = if (gpuMode == BootGpuMode.EMULATOR_CPU_FALLBACK) "EMULATOR CPU READY" else "PATH A RUNTIME READY"
         }
 
@@ -468,7 +690,7 @@ class ContainerManager(private val context: Context) {
         val out = if (root != null) {
             execCapture(listOf(runtimeExe().absolutePath, "-b", root))
         } else {
-            "No container staged yet. Create a container to inspect its 3-domain Binder arena."
+            "No container staged yet. Download or import a ColorOS 17 OTA to inspect its 3-domain Binder arena."
         }
         _status.update { it.copy(binderDumpOutput = out) }
         appendLog(LogChannel.BINDER, "Refreshed 3-domain Binder state")
@@ -524,22 +746,45 @@ class ContainerManager(private val context: Context) {
         result
     }
 
-    suspend fun exportLogsZip(): File = withContext(Dispatchers.IO) {
-        val out = File(context.cacheDir, "colorbox_diagnostics_${System.currentTimeMillis()}.zip")
-        ZipOutputStream(FileOutputStream(out)).use { zos ->
-            zos.putNextEntry(ZipEntry("console.log"))
-            val text = _logs.value.joinToString("\n") { "[${it.channel.tag}] ${it.message}" }
-            zos.write(text.toByteArray())
-            zos.closeEntry()
-
-            val dump = _status.value.binderDumpOutput
-            if (dump.isNotBlank()) {
-                zos.putNextEntry(ZipEntry("binder_3domain.txt"))
-                zos.write(dump.toByteArray())
-                zos.closeEntry()
-            }
+    fun buildDiagnosticReportText(telemetry: HardwareTelemetry): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        val st = _status.value
+        val sb = StringBuilder()
+        sb.appendLine("=== ColorBox Diagnostic Report (${fmt.format(Date())}) ===")
+        sb.appendLine("Device: ${telemetry.deviceModel} | ${telemetry.androidVersion} | Kernel: ${telemetry.kernelRelease}")
+        sb.appendLine("Arch: ${telemetry.cpuArch} | PageSize: ${telemetry.pageSizeBytes} | RAM: %.1f GB | Free: %.1f GB".format(Locale.US, telemetry.totalRamGb, telemetry.freeStorageGb))
+        sb.appendLine("GPU: ${telemetry.gpuName} (${telemetry.gpuDriverName} ${telemetry.gpuDriverInfo}) | Vulkan ${telemetry.vulkanApiVersion} | MaliProp=${telemetry.isProprietaryMali} PanVK=${telemetry.isPanVk}")
+        sb.appendLine("BootStage: ${st.bootStage} | Mode: ${st.activeGpuMode.shortLabel} | gpuHost=${st.gpuHostRunning} | daemon=${st.runtimeDaemonRunning} | guestInit=${st.guestInitRunning}")
+        sb.appendLine("RuntimeProbe: ${st.runtimeBinaryInfo}")
+        sb.appendLine("GpuHostProbe: ${st.gpuHostProbeLine}")
+        sb.appendLine()
+        sb.appendLine("--- Containers (${_containers.value.size}) ---")
+        _containers.value.forEach { c ->
+            sb.appendLine("• ${c.name} [${c.id}] source=${c.firmwareSource} fileExists=${c.firmwareFilePath.isNotBlank() && File(c.firmwareFilePath).exists()} guestInit=${c.hasGuestInit} patchedSvc=${c.patchedSyscallCount}")
         }
-        appendLog(LogChannel.RUNTIME, "Exported diagnostic bundle: ${out.name}")
+        if (st.binderDumpOutput.isNotBlank()) {
+            sb.appendLine()
+            sb.appendLine("--- 3-Domain Binder Arena ---")
+            sb.appendLine(st.binderDumpOutput)
+        }
+        if (st.bootLogTail.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("--- Boot Tail ---")
+            st.bootLogTail.forEach { sb.appendLine(it) }
+        }
+        sb.appendLine()
+        sb.appendLine("--- Console Logs (${_logs.value.size}) ---")
+        val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+        _logs.value.forEach { entry ->
+            val errTag = if (entry.isError) " ERROR" else ""
+            sb.appendLine("${timeFmt.format(Date(entry.timestampMs))} [${entry.channel.tag}$errTag] ${entry.message}")
+        }
+        return sb.toString()
+    }
+
+    suspend fun writeDiagnosticReportFile(telemetry: HardwareTelemetry): File = withContext(Dispatchers.IO) {
+        val out = File(context.cacheDir, "colorbox_logs_${System.currentTimeMillis()}.txt")
+        out.writeText(buildDiagnosticReportText(telemetry))
         out
     }
 

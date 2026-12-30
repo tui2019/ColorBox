@@ -225,6 +225,14 @@ data class DownloadState(
             phase == DownloadPhase.STAGING
 }
 
+data class UnpackState(
+    val containerId: String? = null,
+    val isUnpacking: Boolean = false,
+    val stage: String = "",
+    val progress: Float = 0f,
+    val error: String? = null
+)
+
 enum class LogChannel(val tag: String) {
     RUNTIME("runtime"),
     GPU_HOST("gpu-host"),

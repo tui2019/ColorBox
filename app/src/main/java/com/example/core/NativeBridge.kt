@@ -36,6 +36,37 @@ object NativeBridge {
         outAck: BooleanArray
     ): Long
 
+    @JvmStatic
+    private external fun nativeUnpackErofsImage(imgPath: String, destDir: String): String
+
+    data class ErofsUnpackResult(
+        val ok: Boolean,
+        val files: Int = 0,
+        val dirs: Int = 0,
+        val symlinks: Int = 0,
+        val errors: Int = 0,
+        val message: String = ""
+    )
+
+    fun unpackErofsImage(imgPath: String, destDir: String): ErofsUnpackResult {
+        if (!loaded) {
+            return ErofsUnpackResult(false, message = "Native bridge not loaded (${loadError ?: "unknown"})")
+        }
+        return runCatching {
+            val j = JSONObject(nativeUnpackErofsImage(imgPath, destDir))
+            ErofsUnpackResult(
+                ok = j.optBoolean("ok", false),
+                files = j.optInt("files", 0),
+                dirs = j.optInt("dirs", 0),
+                symlinks = j.optInt("symlinks", 0),
+                errors = j.optInt("errors", 0),
+                message = j.optString("message", "")
+            )
+        }.getOrElse { ex ->
+            ErofsUnpackResult(false, message = "JNI unpack error: ${ex.message}")
+        }
+    }
+
     fun renderPathAFrame(
         surface: Surface?,
         width: Int,

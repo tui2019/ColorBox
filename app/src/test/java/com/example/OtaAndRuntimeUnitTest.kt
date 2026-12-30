@@ -5,6 +5,7 @@ import com.example.core.DownloadPhase
 import com.example.core.FirmwareDownloader
 import com.example.core.OplusOtaClient
 import com.example.core.OplusRegion
+import com.example.core.OtaPayloadExtractor
 import com.example.core.OtaPayloadInspector
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
@@ -346,5 +347,87 @@ class OtaAndRuntimeUnitTest {
         assertEquals(1, patched.patchedApplied)
         assertTrue("Expected .stubs trampoline file", File(elfFile.parentFile, "libc.so.stubs").exists())
         assertTrue("Expected .orig backup file", File(elfFile.parentFile, "libc.so.orig").exists())
+    }
+
+    @Test
+    fun `ota payload extractor decodes CrAU v2 REPLACE_XZ REPLACE and ZERO from stored OTA ZIP`() = runTest {
+        fun varint(v: Long): ByteArray {
+            val out = ByteArrayOutputStream()
+            var n = v
+            while (true) {
+                if ((n and 0x7FL.inv()) == 0L) {
+                    out.write(n.toInt())
+                    break
+                } else {
+                    out.write(((n.toInt() and 0x7F) or 0x80))
+                    n = n ushr 7
+                }
+            }
+            return out.toByteArray()
+        }
+        fun fieldVarint(fn: Int, v: Long): ByteArray = varint(((fn shl 3) or 0).toLong()) + varint(v)
+        fun fieldBytes(fn: Int, data: ByteArray): ByteArray = varint(((fn shl 3) or 2).toLong()) + varint(data.size.toLong()) + data
+
+        val blockSize = 4096
+        val block0 = ByteArray(blockSize) { 0x41 } // 'A' via XZ
+        val block1 = ByteArray(blockSize) { 0x00 } // ZERO
+        val block2 = ByteArray(blockSize) { 0x42 } // 'B' via REPLACE
+
+        val xzBytes = ByteArrayOutputStream().use { bos ->
+            org.tukaani.xz.XZOutputStream(bos, org.tukaani.xz.LZMA2Options(1)).use { it.write(block0) }
+            bos.toByteArray()
+        }
+        val op0 = fieldVarint(1, 8) + fieldVarint(2, 0) + fieldVarint(3, xzBytes.size.toLong()) +
+            fieldBytes(6, fieldVarint(1, 0) + fieldVarint(2, 1))
+        val op1 = fieldVarint(1, 6) +
+            fieldBytes(6, fieldVarint(1, 1) + fieldVarint(2, 1))
+        val op2 = fieldVarint(1, 0) + fieldVarint(2, xzBytes.size.toLong()) + fieldVarint(3, block2.size.toLong()) +
+            fieldBytes(6, fieldVarint(1, 2) + fieldVarint(2, 1))
+
+        val partInfo = fieldVarint(1, (3L * blockSize))
+        val partUpdate = fieldBytes(1, "system".toByteArray()) +
+            fieldBytes(7, partInfo) +
+            fieldBytes(8, op0) + fieldBytes(8, op1) + fieldBytes(8, op2)
+        val manifestBytes = fieldVarint(3, blockSize.toLong()) + fieldBytes(13, partUpdate)
+
+        val payloadBytes = ByteArrayOutputStream().apply {
+            val dos = DataOutputStream(this)
+            dos.writeBytes("CrAU")
+            dos.writeLong(2L)
+            dos.writeLong(manifestBytes.size.toLong())
+            dos.writeInt(0)
+            dos.write(manifestBytes)
+            dos.write(xzBytes)
+            dos.write(block2)
+        }.toByteArray()
+
+        val zipFile = File(tempFolder.newFolder("ota_extract"), "test_ota.zip")
+        java.util.zip.ZipOutputStream(zipFile.outputStream()).use { zos ->
+            val crc = java.util.zip.CRC32().apply { update(payloadBytes) }
+            val entry = java.util.zip.ZipEntry("payload.bin").apply {
+                method = java.util.zip.ZipEntry.STORED
+                size = payloadBytes.size.toLong()
+                compressedSize = payloadBytes.size.toLong()
+                this.crc = crc.value
+            }
+            zos.putNextEntry(entry)
+            zos.write(payloadBytes)
+            zos.closeEntry()
+        }
+
+        val manifest = OtaPayloadExtractor.parseManifest(zipFile)
+        assertEquals(blockSize, manifest.blockSize)
+        assertEquals(1, manifest.partitions.size)
+        assertEquals("system", manifest.partitions[0].name)
+
+        val outImg = File(tempFolder.newFolder("out_img"), "system.img")
+        OtaPayloadExtractor.extractPartitionImage(zipFile, manifest, manifest.partitions[0], outImg)
+        val result = outImg.readBytes()
+        assertEquals(3 * blockSize, result.size)
+        assertEquals(0x41.toByte(), result[0])
+        assertEquals(0x41.toByte(), result[blockSize - 1])
+        assertEquals(0x00.toByte(), result[blockSize])
+        assertEquals(0x42.toByte(), result[2 * blockSize])
+        assertEquals(0x42.toByte(), result[3 * blockSize - 1])
     }
 }
