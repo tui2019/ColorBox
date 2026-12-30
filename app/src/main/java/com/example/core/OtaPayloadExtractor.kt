@@ -1,5 +1,7 @@
 package com.example.core
 
+import android.content.Context
+import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -7,12 +9,16 @@ import kotlinx.coroutines.withContext
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import org.tukaani.xz.XZInputStream
 import java.io.ByteArrayInputStream
+import java.io.Closeable
+import java.io.EOFException
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.FileChannel
 import java.util.zip.ZipFile
 
 /**
@@ -71,107 +77,144 @@ object OtaPayloadExtractor {
         val message: String = ""
     )
 
+    interface RandomAccessSource : Closeable {
+        val name: String
+        fun length(): Long
+        fun readFully(offset: Long, buf: ByteArray, off: Int = 0, len: Int = buf.size)
+    }
+
+    class FileRandomAccessSource(private val file: File) : RandomAccessSource {
+        private val raf = RandomAccessFile(file, "r")
+        override val name: String = file.name
+        override fun length(): Long = raf.length()
+        override fun readFully(offset: Long, buf: ByteArray, off: Int, len: Int) {
+            raf.seek(offset)
+            raf.readFully(buf, off, len)
+        }
+        override fun close() = raf.close()
+    }
+
+    class ChannelRandomAccessSource(
+        override val name: String,
+        private val channel: FileChannel,
+        private val extraCloseables: List<Closeable> = emptyList()
+    ) : RandomAccessSource {
+        override fun length(): Long = channel.size()
+        override fun readFully(offset: Long, buf: ByteArray, off: Int, len: Int) {
+            var done = 0
+            while (done < len) {
+                val bb = ByteBuffer.wrap(buf, off + done, len - done)
+                val n = channel.read(bb, offset + done)
+                if (n < 0) throw EOFException("Unexpected EOF at offset ${offset + done} in $name")
+                done += n
+            }
+        }
+        override fun close() {
+            runCatching { channel.close() }
+            extraCloseables.forEach { runCatching { it.close() } }
+        }
+    }
+
     /**
      * Locates the byte offset of `payload.bin` inside an OTA `.zip` (when stored
      * uncompressed, method 0 — standard for all Android/OPLUS A/B OTAs) or returns
      * `0L` if [sourceFile] is already a standalone `CrAU` `payload.bin`.
      */
-    fun findPayloadOffset(sourceFile: File): Long {
-        RandomAccessFile(sourceFile, "r").use { raf ->
-            val magic = ByteArray(4)
-            if (raf.read(magic) < 4) throw IOException("Firmware file is empty")
-            if (magic[0] == 'C'.code.toByte() && magic[1] == 'r'.code.toByte() &&
-                magic[2] == 'A'.code.toByte() && magic[3] == 'U'.code.toByte()
-            ) {
-                return 0L
-            }
-            if (magic[0] != 0x50.toByte() || magic[1] != 0x4B.toByte()) {
-                throw IOException("Not a valid OTA ZIP or CrAU payload.bin")
-            }
+    fun findPayloadOffset(sourceFile: File): Long =
+        FileRandomAccessSource(sourceFile).use { findPayloadOffset(it) }
 
-            // Scan local ZIP headers (and handle ZIP64 extended sizes) for payload.bin
-            var pos = 0L
-            val fileLen = raf.length()
-            val hdr = ByteArray(30)
-            var entriesScanned = 0
-            while (pos + 30 <= fileLen && entriesScanned < 256) {
-                raf.seek(pos)
-                raf.readFully(hdr)
-                val sig = leInt(hdr, 0)
-                if (sig != 0x04034B50) break
-                val flags = leShort(hdr, 6)
-                val method = leShort(hdr, 8)
-                val compSize32 = leInt(hdr, 18).toLong() and 0xFFFFFFFFL
-                val nameLen = leShort(hdr, 26)
-                val extraLen = leShort(hdr, 28)
-
-                val nameBytes = ByteArray(nameLen)
-                raf.readFully(nameBytes)
-                val entryName = String(nameBytes, Charsets.UTF_8)
-                val extraBytes = ByteArray(extraLen)
-                if (extraLen > 0) raf.readFully(extraBytes)
-
-                val dataPos = pos + 30L + nameLen + extraLen
-                if (entryName == "payload.bin") {
-                    if (method != 0) {
-                        throw IOException("payload.bin is compressed (method=$method); expected STORED A/B OTA")
-                    }
-                    return dataPos
-                }
-
-                var entryCompSize = compSize32
-                if (entryCompSize == 0xFFFFFFFFL && extraLen >= 4) {
-                    entryCompSize = parseZip64Size(extraBytes) ?: entryCompSize
-                }
-                if ((flags and 0x08) != 0 && entryCompSize == 0L) {
-                    // Fallback to ZipFile central directory lookup if data descriptor used
-                    break
-                }
-                pos = dataPos + entryCompSize
-                entriesScanned++
-            }
-
-            // Fast fallback: scan the first 2 MB of the ZIP for the "CrAU" magic header
-            raf.seek(0L)
-            val probeLen = minOf(fileLen, 2L * 1024L * 1024L).toInt()
-            val probe = ByteArray(probeLen)
-            raf.readFully(probe)
-            for (i in 0 until probeLen - 8) {
-                if (probe[i] == 'C'.code.toByte() && probe[i + 1] == 'r'.code.toByte() &&
-                    probe[i + 2] == 'A'.code.toByte() && probe[i + 3] == 'U'.code.toByte()
-                ) {
-                    val ver = ByteBuffer.wrap(probe, i + 4, 8).order(ByteOrder.BIG_ENDIAN).long
-                    if (ver == 2L) return i.toLong()
-                }
-            }
-            throw IOException("payload.bin (CrAU v2) not found inside ${sourceFile.name}")
+    fun findPayloadOffset(source: RandomAccessSource): Long {
+        val fileLen = source.length()
+        if (fileLen < 4L) throw IOException("Firmware file is empty")
+        val magic = ByteArray(4)
+        source.readFully(0L, magic)
+        if (magic[0] == 'C'.code.toByte() && magic[1] == 'r'.code.toByte() &&
+            magic[2] == 'A'.code.toByte() && magic[3] == 'U'.code.toByte()
+        ) {
+            return 0L
         }
+        if (magic[0] != 0x50.toByte() || magic[1] != 0x4B.toByte()) {
+            throw IOException("Not a valid OTA ZIP or CrAU payload.bin")
+        }
+
+        // Scan local ZIP headers (and handle ZIP64 extended sizes) for payload.bin
+        var pos = 0L
+        val hdr = ByteArray(30)
+        var entriesScanned = 0
+        while (pos + 30 <= fileLen && entriesScanned < 256) {
+            source.readFully(pos, hdr)
+            val sig = leInt(hdr, 0)
+            if (sig != 0x04034B50) break
+            val flags = leShort(hdr, 6)
+            val method = leShort(hdr, 8)
+            val compSize32 = leInt(hdr, 18).toLong() and 0xFFFFFFFFL
+            val nameLen = leShort(hdr, 26)
+            val extraLen = leShort(hdr, 28)
+
+            val nameBytes = ByteArray(nameLen)
+            source.readFully(pos + 30L, nameBytes)
+            val entryName = String(nameBytes, Charsets.UTF_8)
+            val extraBytes = ByteArray(extraLen)
+            if (extraLen > 0) source.readFully(pos + 30L + nameLen, extraBytes)
+
+            val dataPos = pos + 30L + nameLen + extraLen
+            if (entryName == "payload.bin") {
+                if (method != 0) {
+                    throw IOException("payload.bin is compressed (method=$method); expected STORED A/B OTA")
+                }
+                return dataPos
+            }
+
+            var entryCompSize = compSize32
+            if (entryCompSize == 0xFFFFFFFFL && extraLen >= 4) {
+                entryCompSize = parseZip64Size(extraBytes) ?: entryCompSize
+            }
+            if ((flags and 0x08) != 0 && entryCompSize == 0L) {
+                break
+            }
+            pos = dataPos + entryCompSize
+            entriesScanned++
+        }
+
+        // Fast fallback: scan the first 2 MB of the ZIP for the "CrAU" magic header
+        val probeLen = minOf(fileLen, 2L * 1024L * 1024L).toInt()
+        val probe = ByteArray(probeLen)
+        source.readFully(0L, probe)
+        for (i in 0 until probeLen - 8) {
+            if (probe[i] == 'C'.code.toByte() && probe[i + 1] == 'r'.code.toByte() &&
+                probe[i + 2] == 'A'.code.toByte() && probe[i + 3] == 'U'.code.toByte()
+            ) {
+                val ver = ByteBuffer.wrap(probe, i + 4, 8).order(ByteOrder.BIG_ENDIAN).long
+                if (ver == 2L) return i.toLong()
+            }
+        }
+        throw IOException("payload.bin (CrAU v2) not found inside ${source.name}")
     }
 
-    fun parseManifest(sourceFile: File, payloadOffset: Long = findPayloadOffset(sourceFile)): PayloadManifest {
-        RandomAccessFile(sourceFile, "r").use { raf ->
-            raf.seek(payloadOffset)
-            val hdr = ByteArray(24)
-            raf.readFully(hdr)
-            if (hdr[0] != 'C'.code.toByte() || hdr[1] != 'r'.code.toByte() ||
-                hdr[2] != 'A'.code.toByte() || hdr[3] != 'U'.code.toByte()
-            ) {
-                throw IOException("Invalid CrAU magic at offset $payloadOffset")
-            }
-            val bb = ByteBuffer.wrap(hdr, 4, 20).order(ByteOrder.BIG_ENDIAN)
-            val version = bb.long
-            val manifestSize = bb.long
-            val metadataSigSize = if (version >= 2L) bb.int.toLong() and 0xFFFFFFFFL else 0L
-            if (manifestSize <= 0L || manifestSize > 32L * 1024L * 1024L) {
-                throw IOException("Invalid manifest size: $manifestSize")
-            }
+    fun parseManifest(sourceFile: File, payloadOffset: Long = findPayloadOffset(sourceFile)): PayloadManifest =
+        FileRandomAccessSource(sourceFile).use { parseManifest(it, payloadOffset) }
 
-            val manifestBytes = ByteArray(manifestSize.toInt())
-            raf.readFully(manifestBytes)
-            val dataStart = payloadOffset + (if (version >= 2L) 24L else 20L) + manifestSize + metadataSigSize
-
-            return decodeDeltaArchiveManifest(manifestBytes, dataStart)
+    fun parseManifest(source: RandomAccessSource, payloadOffset: Long = findPayloadOffset(source)): PayloadManifest {
+        val hdr = ByteArray(24)
+        source.readFully(payloadOffset, hdr)
+        if (hdr[0] != 'C'.code.toByte() || hdr[1] != 'r'.code.toByte() ||
+            hdr[2] != 'A'.code.toByte() || hdr[3] != 'U'.code.toByte()
+        ) {
+            throw IOException("Invalid CrAU magic at offset $payloadOffset")
         }
+        val bb = ByteBuffer.wrap(hdr, 4, 20).order(ByteOrder.BIG_ENDIAN)
+        val version = bb.long
+        val manifestSize = bb.long
+        val metadataSigSize = if (version >= 2L) bb.int.toLong() and 0xFFFFFFFFL else 0L
+        if (manifestSize <= 0L || manifestSize > 32L * 1024L * 1024L) {
+            throw IOException("Invalid manifest size: $manifestSize")
+        }
+
+        val manifestBytes = ByteArray(manifestSize.toInt())
+        source.readFully(payloadOffset + 24L, manifestBytes)
+        val dataStart = payloadOffset + (if (version >= 2L) 24L else 20L) + manifestSize + metadataSigSize
+
+        return decodeDeltaArchiveManifest(manifestBytes, dataStart)
     }
 
     /**
@@ -184,6 +227,18 @@ object OtaPayloadExtractor {
         outImgFile: File,
         onProgress: (Float) -> Unit = {}
     ) = withContext(Dispatchers.IO) {
+        FileRandomAccessSource(sourceFile).use { src ->
+            extractPartitionImage(src, manifest, partition, outImgFile, onProgress)
+        }
+    }
+
+    suspend fun extractPartitionImage(
+        src: RandomAccessSource,
+        manifest: PayloadManifest,
+        partition: PartitionPlan,
+        outImgFile: File,
+        onProgress: (Float) -> Unit = {}
+    ) = withContext(Dispatchers.IO) {
         outImgFile.parentFile?.mkdirs()
         if (outImgFile.exists()) outImgFile.delete()
 
@@ -191,76 +246,69 @@ object OtaPayloadExtractor {
         val zeroBlock = ByteArray(blockSize.toInt())
         val copyBuf = ByteArray(128 * 1024)
 
-        RandomAccessFile(sourceFile, "r").use { src ->
-            RandomAccessFile(outImgFile, "rw").use { dst ->
-                if (partition.sizeBytes > 0L) {
-                    dst.setLength(partition.sizeBytes)
-                }
+        RandomAccessFile(outImgFile, "rw").use { dst ->
+            if (partition.sizeBytes > 0L) {
+                dst.setLength(partition.sizeBytes)
+            }
 
-                val totalOps = partition.operations.size.coerceAtLeast(1)
-                partition.operations.forEachIndexed { idx, op ->
-                    currentCoroutineContext().ensureActive()
-                    when (op.type) {
-                        OP_ZERO -> {
+            val totalOps = partition.operations.size.coerceAtLeast(1)
+            partition.operations.forEachIndexed { idx, op ->
+                currentCoroutineContext().ensureActive()
+                when (op.type) {
+                    OP_ZERO -> {
+                        for (ext in op.dstExtents) {
+                            dst.seek(ext.startBlock * blockSize)
+                            var remBlocks = ext.numBlocks
+                            while (remBlocks > 0L) {
+                                dst.write(zeroBlock)
+                                remBlocks--
+                            }
+                        }
+                    }
+
+                    OP_REPLACE, OP_REPLACE_XZ, OP_REPLACE_BZ -> {
+                        val rawLen = op.dataLength.toInt()
+                        val rawBytes = ByteArray(rawLen)
+                        src.readFully(manifest.dataStartOffset + op.dataOffset, rawBytes)
+
+                        val stream = when (op.type) {
+                            OP_REPLACE -> ByteArrayInputStream(rawBytes)
+                            OP_REPLACE_XZ -> XZInputStream(ByteArrayInputStream(rawBytes))
+                            OP_REPLACE_BZ -> BZip2CompressorInputStream(ByteArrayInputStream(rawBytes))
+                            else -> throw IOException("Unsupported op type ${op.type}")
+                        }
+
+                        stream.use { input ->
                             for (ext in op.dstExtents) {
                                 dst.seek(ext.startBlock * blockSize)
-                                var remBlocks = ext.numBlocks
-                                while (remBlocks > 0L) {
-                                    dst.write(zeroBlock)
-                                    remBlocks--
+                                var rem = ext.numBlocks * blockSize
+                                while (rem > 0L) {
+                                    val chunk = minOf(rem, copyBuf.size.toLong()).toInt()
+                                    val n = input.read(copyBuf, 0, chunk)
+                                    if (n <= 0) break
+                                    dst.write(copyBuf, 0, n)
+                                    rem -= n
                                 }
                             }
                         }
-
-                        OP_REPLACE, OP_REPLACE_XZ, OP_REPLACE_BZ -> {
-                            val rawLen = op.dataLength.toInt()
-                            val rawBytes = ByteArray(rawLen)
-                            src.seek(manifest.dataStartOffset + op.dataOffset)
-                            src.readFully(rawBytes)
-
-                            val stream = when (op.type) {
-                                OP_REPLACE -> ByteArrayInputStream(rawBytes)
-                                OP_REPLACE_XZ -> XZInputStream(ByteArrayInputStream(rawBytes))
-                                OP_REPLACE_BZ -> BZip2CompressorInputStream(ByteArrayInputStream(rawBytes))
-                                else -> throw IOException("Unsupported op type ${op.type}")
-                            }
-
-                            stream.use { input ->
-                                for (ext in op.dstExtents) {
-                                    dst.seek(ext.startBlock * blockSize)
-                                    var rem = ext.numBlocks * blockSize
-                                    while (rem > 0L) {
-                                        val chunk = minOf(rem, copyBuf.size.toLong()).toInt()
-                                        val n = input.read(copyBuf, 0, chunk)
-                                        if (n <= 0) break
-                                        dst.write(copyBuf, 0, n)
-                                        rem -= n
-                                    }
-                                }
-                            }
-                        }
-
-                        else -> {
-                            throw IOException(
-                                "Unsupported OTA InstallOperation type=${op.type} in partition ${partition.name}"
-                            )
-                        }
                     }
 
-                    if (idx % 8 == 0 || idx == totalOps - 1) {
-                        onProgress((idx + 1).toFloat() / totalOps.toFloat())
+                    else -> {
+                        throw IOException(
+                            "Unsupported OTA InstallOperation type=${op.type} in partition ${partition.name}"
+                        )
                     }
+                }
+
+                if (idx % 8 == 0 || idx == totalOps - 1) {
+                    onProgress((idx + 1).toFloat() / totalOps.toFloat())
                 }
             }
         }
     }
 
     /**
-     * End-to-end unpack of a downloaded ColorOS 17 / Android 17 OTA into [destRoot]:
-     *  1. Extracts `system`, `system_ext`, `product`, and `vendor` one by one
-     *  2. Unpacks each EROFS image natively into [destRoot] and deletes the temp `.img`
-     *  3. Unpacks `com.android.runtime.apex` (if present in `system/apex/`) into `apex/com.android.runtime/`
-     *     so Bionic `libc.so` and `linker64` are available for patching & guest execution.
+     * End-to-end unpack of a downloaded ColorOS 17 / Android 17 OTA file into [destRoot].
      */
     suspend fun unpackOtaToRootfs(
         otaFile: File,
@@ -278,7 +326,49 @@ object OtaPayloadExtractor {
         // First extract any top-level metadata / plain ZIP rootfs files if present
         OtaPayloadInspector.extractStagingEntriesFromZip(otaFile, destRoot)
 
-        val manifest = runCatching { parseManifest(otaFile) }.getOrElse { ex ->
+        FileRandomAccessSource(otaFile).use { source ->
+            unpackSourceToRootfs(source, destRoot, workDir, onStatus, onLog)
+        }
+    }
+
+    /**
+     * End-to-end unpack directly from a SAF `content://` URI via `ParcelFileDescriptor`
+     * + `FileChannel` random access (no extra 8–9 GB copy into app-private storage).
+     */
+    suspend fun unpackOtaUriToRootfs(
+        context: Context,
+        otaUri: Uri,
+        displayName: String,
+        destRoot: File,
+        workDir: File,
+        onStatus: (stage: String, progress: Float) -> Unit,
+        onLog: (String, Boolean) -> Unit
+    ): UnpackSummary = withContext(Dispatchers.IO) {
+        val pfd = runCatching { context.contentResolver.openFileDescriptor(otaUri, "r") }.getOrNull()
+            ?: return@withContext UnpackSummary(
+                false,
+                message = "Cannot open imported OTA URI ($displayName). Re-import the archive via Import Local to refresh permission."
+            )
+        val fis = FileInputStream(pfd.fileDescriptor)
+        ChannelRandomAccessSource(
+            name = displayName.ifBlank { otaUri.lastPathSegment ?: "imported_ota.zip" },
+            channel = fis.channel,
+            extraCloseables = listOf(fis, pfd)
+        ).use { source ->
+            workDir.mkdirs()
+            destRoot.mkdirs()
+            unpackSourceToRootfs(source, destRoot, workDir, onStatus, onLog)
+        }
+    }
+
+    private suspend fun unpackSourceToRootfs(
+        source: RandomAccessSource,
+        destRoot: File,
+        workDir: File,
+        onStatus: (stage: String, progress: Float) -> Unit,
+        onLog: (String, Boolean) -> Unit
+    ): UnpackSummary = withContext(Dispatchers.IO) {
+        val manifest = runCatching { parseManifest(source) }.getOrElse { ex ->
             val hasInit = File(destRoot, "system/bin/init").exists() || File(destRoot, "init").exists()
             return@withContext if (hasInit) {
                 UnpackSummary(true, listOf("zip-rootfs"), hasGuestInit = true, message = "Unpacked plain rootfs ZIP")
@@ -299,7 +389,7 @@ object OtaPayloadExtractor {
         }
 
         onLog(
-            "Starting CrAU v2 unpack (${targets.joinToString { it.first }}) from ${otaFile.name}...",
+            "Starting CrAU v2 unpack (${targets.joinToString { it.first }}) from ${source.name}...",
             false
         )
 
@@ -339,7 +429,7 @@ object OtaPayloadExtractor {
             )
 
             try {
-                extractPartitionImage(otaFile, manifest, plan, tempImg) { p ->
+                extractPartitionImage(source, manifest, plan, tempImg) { p ->
                     onStatus(
                         "Extracting $partName.img (${(p * 100).toInt()}%)...",
                         baseFrac + p * sliceFrac * 0.72f

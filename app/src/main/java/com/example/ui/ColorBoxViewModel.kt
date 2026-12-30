@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -295,6 +296,12 @@ class ColorBoxViewModel(application: Application) : AndroidViewModel(application
 
     fun importFirmware(uri: Uri) {
         viewModelScope.launch {
+            runCatching {
+                getApplication<Application>().contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
             _busyMessage.value = "Inspecting OTA / payload.bin..."
             val res = manager.inspectImportedFirmware(uri)
             _busyMessage.value = null
@@ -308,9 +315,10 @@ class ColorBoxViewModel(application: Application) : AndroidViewModel(application
                     name = res.fileName.substringBeforeLast('.').take(28),
                     profile = "$label • ${_gpuMode.value.shortLabel}",
                     otaResult = res,
+                    firmwareUri = uri,
                     gpuMode = _gpuMode.value
                 )
-                _toastMessage.value = "Parsed ${res.partitions.size} partitions from ${res.fileName}"
+                _toastMessage.value = "Imported ${res.fileName} (${res.partitions.size} partitions) — tap Unpack Firmware"
             }
         }
     }

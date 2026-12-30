@@ -448,5 +448,40 @@ class OtaAndRuntimeUnitTest {
         assertEquals(0x00.toByte(), result[blockSize])
         assertEquals(0x42.toByte(), result[2 * blockSize])
         assertEquals(0x42.toByte(), result[3 * blockSize - 1])
+
+        // Also verify FileChannel-backed RandomAccessSource (used for SAF content:// ParcelFileDescriptor)
+        val chanOutImg = File(tempFolder.newFolder("out_img_chan"), "system.img")
+        java.io.FileInputStream(zipFile).use { fis ->
+            OtaPayloadExtractor.ChannelRandomAccessSource(zipFile.name, fis.channel).use { src ->
+                val chanManifest = OtaPayloadExtractor.parseManifest(src)
+                assertEquals(blockSize, chanManifest.blockSize)
+                assertEquals(1, chanManifest.partitions.size)
+                OtaPayloadExtractor.extractPartitionImage(src, chanManifest, chanManifest.partitions[0], chanOutImg)
+            }
+        }
+        assertTrue("Expected identical partition output from ChannelRandomAccessSource", result.contentEquals(chanOutImg.readBytes()))
+    }
+
+    @Test
+    fun `container manager preserves imported SAF content uri in firmwareFilePath`() = runTest {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val mgr = com.example.core.ContainerManager(context)
+        val uri = android.net.Uri.parse("content://com.android.providers.downloads.documents/document/42")
+        val ota = com.example.core.OtaInspectionResult(
+            fileName = "CPH2659_17.0.1.200_EX01_.zip",
+            fileSizeBytes = 8996663418L,
+            formatLabel = "Android OTA ZIP (CrAU v2)",
+            payloadFormatVersion = 2L,
+            partitions = listOf("system", "vendor"),
+            isColorOsLikely = true
+        )
+        val c = mgr.createContainer(
+            name = "CPH2659_17.0.1.200_EX01_",
+            profile = "ColorOS 17 OTA",
+            otaResult = ota,
+            firmwareUri = uri
+        )
+        assertEquals(uri.toString(), c.firmwareFilePath)
+        assertEquals("CPH2659_17.0.1.200_EX01_.zip", c.firmwareSource)
     }
 }

@@ -197,12 +197,16 @@ class ContainerManager(private val context: Context) {
         profile: String,
         otaResult: OtaInspectionResult? = null,
         firmwareFile: File? = null,
+        firmwareUri: Uri? = null,
         gpuMode: BootGpuMode = BootGpuMode.PATH_A_MALI_VULKAN
     ): ContainerConfig = withContext(Dispatchers.IO) {
-        // Deduplicate: if a container already exists for this exact firmwareFile, update it in place
-        if (firmwareFile != null) {
+        val resolvedFirmwarePath = firmwareFile?.absolutePath ?: firmwareUri?.toString().orEmpty()
+        // Deduplicate: if a container already exists for this exact firmwareFile/URI/source, update it in place
+        if (resolvedFirmwarePath.isNotBlank()) {
             val existing = _containers.value.firstOrNull {
-                it.firmwareFilePath == firmwareFile.absolutePath || it.firmwareSource == firmwareFile.name
+                it.firmwareFilePath == resolvedFirmwarePath ||
+                    (firmwareFile != null && it.firmwareSource == firmwareFile.name) ||
+                    (otaResult != null && otaResult.fileName.isNotBlank() && it.firmwareSource == otaResult.fileName)
             }
             if (existing != null) {
                 val root = File(existing.rootDir)
@@ -210,12 +214,12 @@ class ContainerManager(private val context: Context) {
                 val updated = existing.copy(
                     name = name,
                     profile = profile,
-                    firmwareSource = otaResult?.fileName ?: firmwareFile.name,
-                    firmwareFilePath = firmwareFile.absolutePath,
+                    firmwareSource = otaResult?.fileName ?: firmwareFile?.name ?: existing.firmwareSource,
+                    firmwareFilePath = resolvedFirmwarePath,
                     partitionsDetected = otaResult?.partitions?.ifEmpty { existing.partitionsDetected }
                         ?: existing.partitionsDetected,
                     gpuMode = gpuMode.label,
-                    hasGuestInit = locateGuestInit(root) != null
+                    hasGuestInit = isRootfsUnpackComplete(root, resolvedFirmwarePath)
                 )
                 writeConfig(File(File(containersRoot, existing.id), "container.json"), updated)
                 loadContainers()
@@ -267,11 +271,11 @@ class ContainerManager(private val context: Context) {
             profile = profile,
             rootDir = root.absolutePath,
             firmwareSource = otaResult?.fileName ?: firmwareFile?.name ?: "Staged ColorOS 17 Bring-up Rootfs",
-            firmwareFilePath = firmwareFile?.absolutePath ?: "",
+            firmwareFilePath = resolvedFirmwarePath,
             partitionsDetected = partitions,
             gpuMode = gpuMode.label,
             patchedSyscallCount = patchedSites,
-            hasGuestInit = hasInit
+            hasGuestInit = isRootfsUnpackComplete(root, resolvedFirmwarePath)
         )
         writeConfig(File(dir, "container.json"), config)
         loadContainers()
@@ -291,9 +295,15 @@ class ContainerManager(private val context: Context) {
         container: ContainerConfig,
         gpuMode: BootGpuMode
     ): OtaPayloadExtractor.UnpackSummary = withContext(Dispatchers.IO) {
-        val otaFile = resolveFirmwareFileFor(container)
-        if (otaFile == null || !otaFile.exists()) {
-            val msg = "No downloaded OTA archive linked to '${container.name}'. Download or import a ColorOS 17 OTA first."
+        val isContentUri = container.firmwareFilePath.startsWith("content://")
+        val otaFile = if (isContentUri) null else resolveFirmwareFileFor(container)
+        val effectiveFirmwarePath = when {
+            isContentUri -> container.firmwareFilePath
+            otaFile != null && otaFile.exists() -> otaFile.absolutePath
+            else -> ""
+        }
+        if (effectiveFirmwarePath.isBlank()) {
+            val msg = "No downloaded or imported OTA archive linked to '${container.name}'. Download or import a ColorOS 17 OTA first."
             _unpackState.value = UnpackState(containerId = container.id, isUnpacking = false, error = msg)
             appendLog(LogChannel.FIRMWARE, msg, isError = true)
             return@withContext OtaPayloadExtractor.UnpackSummary(false, message = msg)
@@ -311,20 +321,39 @@ class ContainerManager(private val context: Context) {
         )
 
         val summary = try {
-            val res = OtaPayloadExtractor.unpackOtaToRootfs(
-                otaFile = otaFile,
-                destRoot = root,
-                workDir = workDir,
-                onStatus = { stage, prog ->
-                    _unpackState.value = UnpackState(
-                        containerId = container.id,
-                        isUnpacking = true,
-                        stage = stage,
-                        progress = prog.coerceIn(0f, 0.96f)
-                    )
-                },
-                onLog = { msg, err -> appendLog(LogChannel.FIRMWARE, msg, isError = err) }
-            )
+            val res = if (isContentUri) {
+                OtaPayloadExtractor.unpackOtaUriToRootfs(
+                    context = context,
+                    otaUri = Uri.parse(container.firmwareFilePath),
+                    displayName = container.firmwareSource,
+                    destRoot = root,
+                    workDir = workDir,
+                    onStatus = { stage, prog ->
+                        _unpackState.value = UnpackState(
+                            containerId = container.id,
+                            isUnpacking = true,
+                            stage = stage,
+                            progress = prog.coerceIn(0f, 0.96f)
+                        )
+                    },
+                    onLog = { msg, err -> appendLog(LogChannel.FIRMWARE, msg, isError = err) }
+                )
+            } else {
+                OtaPayloadExtractor.unpackOtaToRootfs(
+                    otaFile = otaFile!!,
+                    destRoot = root,
+                    workDir = workDir,
+                    onStatus = { stage, prog ->
+                        _unpackState.value = UnpackState(
+                            containerId = container.id,
+                            isUnpacking = true,
+                            stage = stage,
+                            progress = prog.coerceIn(0f, 0.96f)
+                        )
+                    },
+                    onLog = { msg, err -> appendLog(LogChannel.FIRMWARE, msg, isError = err) }
+                )
+            }
 
             // Re-apply ColorBox Path A GPU/HWC/Gralloc overlays over extracted vendor partition
             _unpackState.value = UnpackState(
@@ -336,10 +365,10 @@ class ContainerManager(private val context: Context) {
             ensureBaseRootfsDirs(root)
             injectColorBoxOverlays(root, gpuMode)
             val patched = patchGuestBionicInRoot(root)
-            val hasInit = isRootfsUnpackComplete(root, otaFile.absolutePath)
+            val hasInit = isRootfsUnpackComplete(root, effectiveFirmwarePath)
 
             val updated = container.copy(
-                firmwareFilePath = otaFile.absolutePath,
+                firmwareFilePath = effectiveFirmwarePath,
                 hasGuestInit = hasInit,
                 patchedSyscallCount = patched
             )
@@ -812,7 +841,9 @@ class ContainerManager(private val context: Context) {
         sb.appendLine()
         sb.appendLine("--- Containers (${_containers.value.size}) ---")
         _containers.value.forEach { c ->
-            sb.appendLine("• ${c.name} [${c.id}] source=${c.firmwareSource} fileExists=${c.firmwareFilePath.isNotBlank() && File(c.firmwareFilePath).exists()} guestInit=${c.hasGuestInit} patchedSvc=${c.patchedSyscallCount}")
+            val hasArchive = c.firmwareFilePath.startsWith("content://") ||
+                (c.firmwareFilePath.isNotBlank() && File(c.firmwareFilePath).exists())
+            sb.appendLine("• ${c.name} [${c.id}] source=${c.firmwareSource} fileExists=$hasArchive guestInit=${c.hasGuestInit} patchedSvc=${c.patchedSyscallCount}")
         }
         if (st.binderDumpOutput.isNotBlank()) {
             sb.appendLine()
