@@ -37,8 +37,18 @@ i64 dev_open(const char* g, int flags) {
         return binder_open(2, fd) ? fd : -EIO;
     }
 
-    // /dev/kmsg -> mirror guest init kernel logs to stderr so ColorBox captures them live
+    // /dev/kmsg -> mirror guest init kernel logs to <root>/../run/kmsg.log so
+    // init's SetStddevToNull() cannot silence LOG(FATAL) boot diagnostics
     if (eq(g, "/dev/kmsg")) {
+        if (rootlen > 0) {
+            char p[320];
+            memcpy(p, root, (u64)rootlen);
+            const char* s = "/../run/kmsg.log";
+            memcpy(p + rootlen, s, strlen(s) + 1);
+            i64 fd = sc(N_openat, (u64)-100, (u64)p,
+                        02102 | 02000000 /* O_RDWR|O_CREAT|O_APPEND|O_CLOEXEC */, 0600);
+            if (fd >= 0) return fd;
+        }
         i64 fd = sc(N_fcntl, 2 /* stderr */, 1030 /* F_DUPFD_CLOEXEC */, 3);
         if (fd >= 0) return fd;
     }
