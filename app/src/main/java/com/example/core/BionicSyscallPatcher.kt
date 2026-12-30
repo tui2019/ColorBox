@@ -126,9 +126,17 @@ object BionicSyscallPatcher {
 
     /**
      * Patches a guest Bionic binary in-place (preserving `.orig` backup) and writes
-     * `<name>.stubs` containing the ARM64 trampoline sequence jumping to `rtEntryAddr`.
+     * `<name>.stubs` containing LR-preserving per-site trampolines that compute the
+     * return VA via `adrp`/`add x17` and jump to [rtEntryAddr] without clobbering `x30`.
+     *
+     * [rtEntryAddr] and [pageAlign] MUST match `libcos_runtime.so --info` (`rt_entry`
+     * and `pagesz`, e.g. 4096 on 4 KB devices or 16384 on 16 KB devices).
      */
-    fun patchBinary(target: File, rtEntryAddr: Long = 0x2000000000L): PatchScanResult {
+    fun patchBinary(
+        target: File,
+        rtEntryAddr: Long = 0x20000013C0L,
+        pageAlign: Long = 4096L
+    ): PatchScanResult {
         val bytes = target.readBytes()
         val scan = scanBytes(target.absolutePath, bytes)
         if (!scan.validArm64Elf || scan.patchableFastPathSites == 0) return scan
@@ -138,7 +146,7 @@ object BionicSyscallPatcher {
         val phentsize = bb.getShort(54).toInt() and 0xFFFF
         val phnum = bb.getShort(56).toInt() and 0xFFFF
 
-        // Compute image end (page-aligned to 16 KB for Pixel 9 Pro compatibility)
+        // Compute image end aligned to host page size (exact match with runtime/main.cc)
         var lo = Long.MAX_VALUE
         var hi = 0L
         for (i in 0 until phnum) {
@@ -151,13 +159,21 @@ object BionicSyscallPatcher {
                 if (va + msz > hi) hi = va + msz
             }
         }
-        val pageAlign = 16384L
-        lo = lo and (pageAlign - 1).inv()
-        hi = (hi + pageAlign - 1) and (pageAlign - 1).inv()
+        val effectiveAlign = if (pageAlign >= 4096L && (pageAlign and (pageAlign - 1L)) == 0L) pageAlign else 4096L
+        lo = lo and (effectiveAlign - 1L).inv()
+        hi = (hi + effectiveAlign - 1L) and (effectiveAlign - 1L).inv()
         val stubsVaBase = hi
 
-        // Build .stubs file: [0..7] = rtEntryAddr literal, [8..27] = common trampoline,
-        // followed by 8-byte per-site stubs (stp x16, x17, [sp, #-16]!; b common)
+        // Build .stubs file:
+        //   [0..7]   = rtEntryAddr literal (64-bit absolute VA of rt_entry)
+        //   [8..15]  = common trampoline:
+        //                ldr x16, [pc, #-8]   (0x58FFFFD0)
+        //                br  x16              (0xD61F0200)
+        //   [16 + k*16] = per-site LR-preserving stub (16 bytes):
+        //                adrp x17, page_delta(stub_va -> site_va + 4)
+        //                add  x17, x17, #((site_va + 4) & 0xFFF)
+        //                b    common (offset 8)
+        //                nop
         val stubs = ByteArrayOutputStream()
         fun emitLong(v: Long) {
             val b = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v).array()
@@ -168,16 +184,10 @@ object BionicSyscallPatcher {
             stubs.write(b)
         }
 
-        emitLong(rtEntryAddr)
-        // Common stub at offset 8:
-        //   stp x16, x17, [sp, #-16]!   (0xA9BF47F0)
-        //   ldr x16, [pc, #-12]         (0x58FFFFB0 -> loads literal at offset 0)
-        //   br  x16                     (0xD61F0200)
         val commonOff = 8L
-        emitInt(0xA9BF47F0.toInt())
-        emitInt(0x58FFFFB0.toInt())
-        emitInt(0xD61F0200.toInt())
-        emitInt(0xD503201F.toInt()) // nop align
+        emitLong(rtEntryAddr)
+        emitInt(0x58FFFFD0.toInt()) // ldr x16, [pc, #-8]
+        emitInt(0xD61F0200.toInt()) // br  x16
 
         var patchedCount = 0
         for (i in 0 until phnum) {
@@ -196,11 +206,31 @@ object BionicSyscallPatcher {
                     val nr = findPrecedingMovX8(bb, fileOff, pos)
                     if (nr != null && nr in interceptedSyscalls) {
                         val siteVa = vaBase + (pos - fileOff)
-                        val delta = (stubsVaBase + commonOff - siteVa) / 4
-                        if (delta in -(1L shl 25) until (1L shl 25)) {
-                            // Encode BL <common> (0x94000000 | imm26)
-                            val blInsn = (0x94000000L or (delta and 0x03FFFFFFL)).toInt()
-                            bb.putInt(pos, blInsn)
+                        val returnVa = siteVa + 4L
+                        val stubOff = stubs.size().toLong()
+                        val stubVa = stubsVaBase + stubOff
+                        val bDelta = (stubVa - siteVa) / 4L
+                        val pageDelta = (returnVa ushr 12) - (stubVa ushr 12)
+                        val commonDelta = (commonOff - (stubOff + 8L)) / 4L
+                        if (bDelta in -(1L shl 25) until (1L shl 25) &&
+                            pageDelta in -(1L shl 20) until (1L shl 20) &&
+                            commonDelta in -(1L shl 25) until (1L shl 25)
+                        ) {
+                            // Encode B <stubVa> (0x14000000 | imm26) — does NOT touch x30 (LR)
+                            val bInsn = (0x14000000L or (bDelta and 0x03FFFFFFL)).toInt()
+                            bb.putInt(pos, bInsn)
+
+                            // Emit per-site stub: adrp x17, pageDelta; add x17, x17, #lo12; b common; nop
+                            val immLo = pageDelta and 0x3L
+                            val immHi = (pageDelta shr 2) and 0x7FFFFL
+                            val adrpInsn = (0x90000000L or (immLo shl 29) or (immHi shl 5) or 17L).toInt()
+                            val addInsn = (0x91000000L or ((returnVa and 0xFFFL) shl 10) or (17L shl 5) or 17L).toInt()
+                            val bCommonInsn = (0x14000000L or (commonDelta and 0x03FFFFFFL)).toInt()
+
+                            emitInt(adrpInsn)
+                            emitInt(addInsn)
+                            emitInt(bCommonInsn)
+                            emitInt(0xD503201F.toInt()) // nop
                             patchedCount++
                         }
                     }

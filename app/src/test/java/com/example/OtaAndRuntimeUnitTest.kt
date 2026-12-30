@@ -343,10 +343,29 @@ class OtaAndRuntimeUnitTest {
         assertEquals(1, scan.patchableFastPathSites)
         assertEquals(listOf(56), scan.matchedSyscallNumbers)
 
-        val patched = BionicSyscallPatcher.patchBinary(elfFile)
+        val patched = BionicSyscallPatcher.patchBinary(
+            target = elfFile,
+            rtEntryAddr = 0x20000013C0L,
+            pageAlign = 4096L
+        )
         assertEquals(1, patched.patchedApplied)
-        assertTrue("Expected .stubs trampoline file", File(elfFile.parentFile, "libc.so.stubs").exists())
+        val stubsFile = File(elfFile.parentFile, "libc.so.stubs")
+        assertTrue("Expected .stubs trampoline file", stubsFile.exists())
         assertTrue("Expected .orig backup file", File(elfFile.parentFile, "libc.so.orig").exists())
+
+        // Verify patched instruction uses B (0x14xxxxxx, preserves LR/x30) rather than BL (0x94xxxxxx)
+        val patchedBb = ByteBuffer.wrap(elfFile.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
+        val patchedInsn = patchedBb.getInt(132)
+        assertEquals("Expected ARM64 B opcode (preserves x30)", 0x14000000, patchedInsn and 0xFC000000.toInt())
+        // Passthrough write svc #0 must remain untouched
+        assertEquals(svc0, patchedBb.getInt(140))
+
+        // Verify .stubs header stores exact rtEntryAddr and 16-byte per-site trampoline
+        val stubsBb = ByteBuffer.wrap(stubsFile.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(32, stubsFile.length().toInt())
+        assertEquals(0x20000013C0L, stubsBb.getLong(0))
+        assertEquals(0x58FFFFD0.toInt(), stubsBb.getInt(8))  // ldr x16, [pc, #-8]
+        assertEquals(0xD61F0200.toInt(), stubsBb.getInt(12)) // br x16
     }
 
     @Test

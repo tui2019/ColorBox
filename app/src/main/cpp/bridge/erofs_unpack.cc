@@ -36,6 +36,7 @@ constexpr uint16_t EROFS_INODE_CHUNK_BASED = 4;
 constexpr uint16_t Z_EROFS_ADVISE_COMPACTED_2B = 0x0001;
 constexpr uint16_t Z_EROFS_ADVISE_BIG_PCLUSTER_1 = 0x0002;
 constexpr uint16_t Z_EROFS_ADVISE_BIG_PCLUSTER_2 = 0x0004;
+constexpr uint16_t Z_EROFS_ADVISE_INTERLACED_PCLUSTER = 0x0008;
 
 constexpr uint8_t Z_EROFS_LCLUSTER_TYPE_PLAIN = 0;
 constexpr uint8_t Z_EROFS_LCLUSTER_TYPE_HEAD1 = 1;
@@ -276,6 +277,7 @@ struct ErofsContext {
 
         uint64_t e_base = mpos + 8;
         bool big_pcluster = (h_advise & (Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2)) != 0;
+        bool interlaced_plain = (h_advise & Z_EROFS_ADVISE_INTERLACED_PCLUSTER) != 0;
 
         if (ino.layout == EROFS_INODE_COMPRESSED_FULL) {
             std::vector<uint8_t> idx_buf(static_cast<size_t>(total_idx) * 8);
@@ -339,6 +341,8 @@ struct ErofsContext {
             std::vector<bool> is_pack_start(total_idx, false);
             std::vector<uint32_t> pack_blkaddr(total_idx, 0);
 
+            uint32_t lobits_4b = std::max(lclusterbits, 12u);
+            uint16_t lomask_4b = static_cast<uint16_t>((1u << lobits_4b) - 1u);
             auto decode_4b_range = [&](uint64_t start_idx, uint64_t count, size_t byte_off) {
                 uint64_t packs = (count + 1) / 2;
                 for (uint64_t p = 0; p < packs; ++p) {
@@ -348,8 +352,8 @@ struct ErofsContext {
                         uint64_t idx = start_idx + p * 2 + k;
                         if (idx >= start_idx + count) break;
                         uint16_t lo = rd16(ptr + k * 2);
-                        types[idx] = static_cast<uint8_t>((lo >> lclusterbits) & 3u);
-                        vals[idx] = static_cast<uint16_t>(lo & lclustermask);
+                        types[idx] = static_cast<uint8_t>((lo >> lobits_4b) & 3u);
+                        vals[idx] = static_cast<uint16_t>(lo & lomask_4b);
                         if (k == 0) {
                             is_pack_start[idx] = true;
                             pack_blkaddr[idx] = blk;
@@ -387,6 +391,11 @@ struct ErofsContext {
                 decode_4b_range(n_init + n_2b, n_tail, static_cast<size_t>(bytes_init + bytes_2b));
             }
 
+            // Match Linux fs/erofs/zmap.c (z_erofs_load_compact_lcluster):
+            // - Without BIG_PCLUSTER, pack_blkaddr is the block BEFORE the first HEAD
+            //   in the pack (nblk starts at 1 -> pre-increment before assigning ex.pblk).
+            // - With BIG_PCLUSTER, pack_blkaddr is the exact block of the first HEAD
+            //   in the pack (nblk starts at 0 -> post-increment by cblks).
             uint32_t cur_pblk = 0;
             for (uint64_t i = 0; i < total_idx; ++i) {
                 if (is_pack_start[i]) {
@@ -402,11 +411,17 @@ struct ErofsContext {
                 }
                 ErofsExtent ex{};
                 ex.type = types[i];
-                ex.la_start = i * lclustersize + vals[i];
-                ex.pblk = cur_pblk;
-                ex.pcluster_blks = cblks;
+                ex.la_start = i * lclustersize + (vals[i] & lclustermask);
+                if (!big_pcluster) {
+                    cur_pblk += 1;
+                    ex.pblk = cur_pblk;
+                    ex.pcluster_blks = 1;
+                } else {
+                    ex.pblk = cur_pblk;
+                    ex.pcluster_blks = cblks;
+                    cur_pblk += cblks;
+                }
                 extents.push_back(ex);
-                cur_pblk += cblks;
             }
         }
 
@@ -424,9 +439,15 @@ struct ErofsContext {
             size_t p_bytes = static_cast<size_t>(ex.pcluster_blks) * blksz;
 
             if (ex.type == Z_EROFS_LCLUSTER_TYPE_PLAIN) {
-                // Plain extent: bytes stored uncompressed in physical block(s)
-                if (out_len > p_bytes) out_len = p_bytes;
-                if (!pread_all(fd, p_off, out.data() + la_start, out_len)) return false;
+                if (out_len > p_bytes) return false;
+                if (interlaced_plain && (la_start & (blksz - 1)) != 0) {
+                    size_t head_len = std::min<size_t>(blksz - static_cast<size_t>(la_start & (blksz - 1)), out_len);
+                    size_t tail_len = out_len - head_len;
+                    if (!pread_all(fd, p_off + p_bytes - head_len, out.data() + la_start, head_len)) return false;
+                    if (tail_len > 0 && !pread_all(fd, p_off, out.data() + la_start + head_len, tail_len)) return false;
+                } else {
+                    if (!pread_all(fd, p_off, out.data() + la_start, out_len)) return false;
+                }
             } else {
                 comp_buf.resize(p_bytes);
                 if (!pread_all(fd, p_off, comp_buf.data(), p_bytes)) return false;
@@ -440,8 +461,8 @@ struct ErofsContext {
                         comp_buf.data(), comp_buf.size(),
                         out.data() + la_start, out_len,
                         false);
-                    if (got2 < out_len && got == 0) {
-                        memset(out.data() + la_start + got2, 0, out_len - got2);
+                    if (got2 < out_len) {
+                        return false;
                     }
                 }
             }

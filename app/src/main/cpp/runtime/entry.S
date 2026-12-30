@@ -1,12 +1,14 @@
 // ColorBox ARM64 freestanding entry & Bionic syscall fast-path trampoline.
-// rt_entry is placed first in .text so BionicSyscallPatcher.kt knows its
-// exact fixed address relative to RT_BASE (0x2000000000).
+// Per-site stubs in <elf>.stubs branch here via `b <stub> -> adrp/add x17 -> br x16`
+// WITHOUT touching guest x30 (LR), so leaf Bionic syscall wrappers return cleanly.
+// Entry contract: x0..x8 = syscall args/nr, x17 = return address (site_va + 4),
+// x30 = untouched guest LR.
 .text
 
 .global rt_entry
 .type rt_entry, %function
 rt_entry:
-    sub sp, sp, #176
+    sub sp, sp, #192
     stp x0, x1,   [sp, #0]
     stp x2, x3,   [sp, #16]
     stp x4, x5,   [sp, #32]
@@ -17,10 +19,10 @@ rt_entry:
     stp x14, x15, [sp, #112]
     stp x18, x30, [sp, #144]
     mrs x9, nzcv
-    str x9, [sp, #160]
+    stp x9, x17,  [sp, #160]
     mov x0, sp
     bl  rt_sys
-    ldr x9, [sp, #160]
+    ldp x9, x16,  [sp, #160]
     msr nzcv, x9
     ldr x1,       [sp, #8]
     ldp x2, x3,   [sp, #16]
@@ -31,9 +33,8 @@ rt_entry:
     ldp x12, x13, [sp, #96]
     ldp x14, x15, [sp, #112]
     ldp x18, x30, [sp, #144]
-    add sp, sp, #176
-    ldp x16, x17, [sp], #16
-    ret
+    add sp, sp, #192
+    br  x16
 
 .global _start
 .type _start, %function

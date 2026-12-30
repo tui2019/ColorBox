@@ -303,6 +303,10 @@ object OtaPayloadExtractor {
             false
         )
 
+        val markerDir = File(destRoot.parentFile ?: workDir, ".unpack_markers").apply { mkdirs() }
+        val completeMarker = File(destRoot.parentFile ?: workDir, ".unpack_complete")
+        completeMarker.delete()
+
         val unpacked = mutableListOf<String>()
         var totalFiles = 0
         var totalSymlinks = 0
@@ -310,9 +314,20 @@ object OtaPayloadExtractor {
         for ((index, triple) in targets.withIndex()) {
             val (partName, relSubdir, plan) = triple
             currentCoroutineContext().ensureActive()
-            val tempImg = File(workDir, "$partName.img")
+            val partMarker = File(markerDir, "$partName.done")
+            val targetDir = if (relSubdir.isEmpty()) destRoot else File(destRoot, relSubdir)
             val baseFrac = index.toFloat() / targets.size.toFloat()
             val sliceFrac = 1f / targets.size.toFloat()
+
+            // Skip already-completed partitions when resuming after an interrupted unpack
+            if (partMarker.exists() && targetDir.exists() && (targetDir.list()?.isNotEmpty() == true)) {
+                unpacked.add(partName)
+                onStatus("Skipping /$partName (already unpacked)...", baseFrac + sliceFrac)
+                onLog("Resuming unpack: /$partName already unpacked, skipping", false)
+                continue
+            }
+
+            val tempImg = File(workDir, "$partName.img")
 
             onStatus(
                 "Extracting $partName.img (${plan.sizeBytes / (1024 * 1024)} MB)...",
@@ -332,7 +347,6 @@ object OtaPayloadExtractor {
                 }
 
                 onStatus("Unpacking $partName EROFS rootfs...", baseFrac + sliceFrac * 0.78f)
-                val targetDir = if (relSubdir.isEmpty()) destRoot else File(destRoot, relSubdir)
                 targetDir.mkdirs()
 
                 val res = NativeBridge.unpackErofsImage(tempImg.absolutePath, targetDir.absolutePath)
@@ -340,7 +354,10 @@ object OtaPayloadExtractor {
                     unpacked.add(partName)
                     totalFiles += res.files
                     totalSymlinks += res.symlinks
-                    onLog("Unpacked /$partName: ${res.message}", false)
+                    if (res.errors == 0) {
+                        partMarker.writeText("ok:${res.files}:${res.symlinks}\n")
+                    }
+                    onLog("Unpacked /$partName: ${res.message}", res.errors > 0)
                 } else {
                     onLog("Partition /$partName unpack note: ${res.message}", true)
                 }
@@ -368,14 +385,18 @@ object OtaPayloadExtractor {
         val initFile = listOf(File(destRoot, "system/bin/init"), File(destRoot, "init"))
             .firstOrNull { it.exists() && it.length() > 0L }
         val hasInit = initFile != null
-        onStatus(if (hasInit) "Unpack complete" else "Unpack finished (init missing)", 1.0f)
+        val allBootTargetsUnpacked = targets.all { (partName, _, _) -> partName in unpacked }
+        if (hasInit && allBootTargetsUnpacked) {
+            completeMarker.writeText("ok:${unpacked.joinToString(",")}\n")
+        }
+        onStatus(if (hasInit && allBootTargetsUnpacked) "Unpack complete" else "Unpack incomplete", 1.0f)
 
         UnpackSummary(
-            ok = unpacked.isNotEmpty(),
+            ok = hasInit && allBootTargetsUnpacked,
             unpackedPartitions = unpacked,
             totalFiles = totalFiles,
             totalSymlinks = totalSymlinks,
-            hasGuestInit = hasInit,
+            hasGuestInit = hasInit && allBootTargetsUnpacked,
             message = "Unpacked ${unpacked.joinToString()} ($totalFiles files, $totalSymlinks symlinks, init=${if (hasInit) "ready" else "missing"})"
         )
     }

@@ -44,6 +44,14 @@ class ContainerManager(private val context: Context) {
     private val _status = MutableStateFlow(RuntimeProcessStatus())
     val status: StateFlow<RuntimeProcessStatus> = _status.asStateFlow()
 
+    private fun updateStatus(transform: (RuntimeProcessStatus) -> RuntimeProcessStatus) {
+        _status.update { cur ->
+            val next = transform(cur)
+            _liveStatus.value = next
+            next
+        }
+    }
+
     private val _unpackState = MutableStateFlow(UnpackState())
     val unpackState: StateFlow<UnpackState> = _unpackState.asStateFlow()
 
@@ -82,7 +90,7 @@ class ContainerManager(private val context: Context) {
     }
 
     private fun appendBootLine(line: String) {
-        _status.update { current ->
+        updateStatus { current ->
             val tail = (current.bootLogTail + line).takeLast(14)
             current.copy(bootLogTail = tail)
         }
@@ -97,9 +105,9 @@ class ContainerManager(private val context: Context) {
             ?.filter { it.isDirectory }
             ?.mapNotNull { dir ->
                 val cfg = readConfig(File(dir, "container.json")) ?: return@mapNotNull null
-                val actualInit = locateGuestInit(File(cfg.rootDir)) != null
-                if (actualInit != cfg.hasGuestInit) {
-                    val updated = cfg.copy(hasGuestInit = actualInit)
+                val actualReady = isRootfsUnpackComplete(File(cfg.rootDir), cfg.firmwareFilePath)
+                if (actualReady != cfg.hasGuestInit) {
+                    val updated = cfg.copy(hasGuestInit = actualReady)
                     writeConfig(File(dir, "container.json"), updated)
                     updated
                 } else {
@@ -174,7 +182,7 @@ class ContainerManager(private val context: Context) {
     suspend fun probeNativeBinaries() = withContext(Dispatchers.IO) {
         val rtInfo = execCapture(listOf(runtimeExe().absolutePath, "--info"))
         val gpuProbe = execCapture(listOf(gpuHostExe().absolutePath, "--probe"))
-        _status.update {
+        updateStatus {
             it.copy(
                 runtimeBinaryInfo = rtInfo,
                 gpuHostProbeLine = gpuProbe
@@ -328,7 +336,7 @@ class ContainerManager(private val context: Context) {
             ensureBaseRootfsDirs(root)
             injectColorBoxOverlays(root, gpuMode)
             val patched = patchGuestBionicInRoot(root)
-            val hasInit = locateGuestInit(root) != null
+            val hasInit = isRootfsUnpackComplete(root, otaFile.absolutePath)
 
             val updated = container.copy(
                 firmwareFilePath = otaFile.absolutePath,
@@ -464,9 +472,31 @@ class ContainerManager(private val context: Context) {
         }
     }
 
+    private fun parseRuntimePatchParams(): Pair<Long, Long>? {
+        val info = _status.value.runtimeBinaryInfo.ifBlank {
+            execCapture(listOf(runtimeExe().absolutePath, "--info"))
+        }
+        val entryMatch = Regex("""rt_entry=0x([0-9a-fA-F]+)""").find(info) ?: return null
+        val pageMatch = Regex("""pagesz=(\d+)""").find(info)
+        val entryAddr = entryMatch.groupValues[1].toLongOrNull(16) ?: return null
+        val pageSize = pageMatch?.groupValues?.get(1)?.toLongOrNull() ?: 4096L
+        return entryAddr to pageSize
+    }
+
     private fun patchGuestBionicInRoot(root: File): Int {
+        val patchParams = parseRuntimePatchParams()
+        if (patchParams == null) {
+            appendLog(
+                LogChannel.RUNTIME,
+                "Skipping static Bionic svc #0 patching (no arm64 rt_entry from runtime probe; seccomp fallback active)"
+            )
+            return 0
+        }
+        val (rtEntryAddr, hostPageSize) = patchParams
+        val rootCanon = runCatching { root.canonicalPath + File.separator }.getOrNull() ?: return 0
         val targets = listOf(
             File(root, "apex/com.android.runtime/lib64/bionic/libc.so"),
+            File(root, "apex/com.android.runtime/bin/linker64"),
             File(root, "system/lib64/bootstrap/libc.so"),
             File(root, "system/lib64/libc.so"),
             File(root, "system/bin/bootstrap/linker64"),
@@ -475,16 +505,23 @@ class ContainerManager(private val context: Context) {
         var totalPatched = 0
         val seenPaths = mutableSetOf<String>()
         for (elf in targets) {
+            if (!elf.exists()) continue
             val canon = runCatching { elf.canonicalPath }.getOrNull() ?: continue
+            // Never follow absolute guest symlinks (e.g. /apex/...) out onto the host system
+            if (!canon.startsWith(rootCanon)) continue
             if (!seenPaths.add(canon)) continue
-            if (elf.exists() && elf.isFile && elf.length() > 4096L) {
+            if (elf.isFile && elf.length() > 4096L) {
                 elf.setWritable(true, true)
-                val res = BionicSyscallPatcher.patchBinary(elf)
+                val res = BionicSyscallPatcher.patchBinary(
+                    target = elf,
+                    rtEntryAddr = rtEntryAddr,
+                    pageAlign = hostPageSize
+                )
                 if (res.patchedApplied > 0) {
                     totalPatched += res.patchedApplied
                     appendLog(
                         LogChannel.RUNTIME,
-                        "Patched ${res.patchedApplied}/${res.totalSvcSites} ARM64 svc #0 fast-path sites in guest ${elf.relativeTo(root).path}"
+                        "Patched ${res.patchedApplied}/${res.totalSvcSites} ARM64 svc #0 fast-path sites in guest ${elf.relativeTo(root).path} (rt_entry=0x${rtEntryAddr.toString(16)}, pagesz=$hostPageSize)"
                     )
                 }
             }
@@ -498,6 +535,21 @@ class ContainerManager(private val context: Context) {
             File(root, "init")
         )
         return candidates.firstOrNull { it.exists() && it.isFile && it.length() > 0L }
+    }
+
+    private fun isRootfsUnpackComplete(root: File, firmwareFilePath: String): Boolean {
+        if (locateGuestInit(root) == null) return false
+        val containerDir = root.parentFile ?: return true
+        // Explicit completion marker written only after all partitions + runtime APEX finish
+        if (File(containerDir, ".unpack_complete").exists()) return true
+        // If an interrupted unpack left unpack_tmp behind, require resuming unpack
+        if (File(containerDir, "unpack_tmp").exists()) return false
+        // Plain rootfs ZIP without an A/B OTA file doesn't unpack vendor/APEX
+        if (firmwareFilePath.isBlank()) return true
+        // Backward-compat check for containers unpacked before .unpack_complete was introduced
+        val apexLibc = File(root, "apex/com.android.runtime/lib64/bionic/libc.so")
+        val vendorEntries = File(root, "vendor").list()?.size ?: 0
+        return apexLibc.exists() && apexLibc.length() > 4096L && vendorEntries >= 4
     }
 
     suspend fun deleteContainer(id: String) = withContext(Dispatchers.IO) {
@@ -525,7 +577,7 @@ class ContainerManager(private val context: Context) {
         gpuSock.delete()
 
         writeInitOverlay(rootDir, gpuMode)
-        _status.update {
+        updateStatus {
             it.copy(
                 activeContainerId = container.id,
                 activeGpuMode = gpuMode,
@@ -626,7 +678,7 @@ class ContainerManager(private val context: Context) {
                     val exitCode = runCatching { proc.waitFor() }.getOrDefault(-1)
                     appendLog(LogChannel.RUNTIME, "Guest init exited with code $exitCode", isError = exitCode != 0)
                     appendBootLine("[guest] exited ($exitCode)")
-                    _status.update { it.copy(guestInitRunning = false, bootStage = "GUEST EXITED ($exitCode)") }
+                    updateStatus { it.copy(guestInitRunning = false, bootStage = "GUEST EXITED ($exitCode)") }
                 }
             }.onFailure { ex ->
                 appendLog(LogChannel.RUNTIME, "Guest init launch error: ${ex.message}", isError = true)
@@ -645,7 +697,7 @@ class ContainerManager(private val context: Context) {
             bootStage = if (gpuMode == BootGpuMode.EMULATOR_CPU_FALLBACK) "EMULATOR CPU READY" else "PATH A RUNTIME READY"
         }
 
-        _status.update {
+        updateStatus {
             it.copy(
                 activeContainerId = container.id,
                 activeGpuMode = gpuMode,
@@ -670,7 +722,7 @@ class ContainerManager(private val context: Context) {
         guestInitProcess = null
         gpuHostProcess = null
         runtimeDaemonProcess = null
-        _status.update {
+        updateStatus {
             it.copy(
                 activeContainerId = null,
                 gpuHostRunning = false,
@@ -692,7 +744,7 @@ class ContainerManager(private val context: Context) {
         } else {
             "No container staged yet. Download or import a ColorOS 17 OTA to inspect its 3-domain Binder arena."
         }
-        _status.update { it.copy(binderDumpOutput = out) }
+        updateStatus { it.copy(binderDumpOutput = out) }
         appendLog(LogChannel.BINDER, "Refreshed 3-domain Binder state")
         out
     }
@@ -848,5 +900,10 @@ class ContainerManager(private val context: Context) {
                 createdAtMs = o.optLong("createdAtMs", 0L)
             )
         }.getOrNull()
+    }
+
+    companion object {
+        private val _liveStatus = MutableStateFlow(RuntimeProcessStatus())
+        val liveStatus: StateFlow<RuntimeProcessStatus> = _liveStatus.asStateFlow()
     }
 }

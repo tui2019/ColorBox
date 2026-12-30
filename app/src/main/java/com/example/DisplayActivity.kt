@@ -47,6 +47,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.ContainerManager
 import com.example.core.NativeBridge
 import com.example.ui.theme.ColorBoxTheme
 import kotlinx.coroutines.CoroutineScope
@@ -109,6 +111,19 @@ private fun DisplayViewport(
     bootLogs: List<String>,
     onExit: () -> Unit
 ) {
+    val liveStatus by ContainerManager.liveStatus.collectAsStateWithLifecycle()
+    val effectiveBootStage = if (liveStatus.activeContainerId != null && liveStatus.bootStage.isNotBlank()) {
+        liveStatus.bootStage
+    } else {
+        bootStage
+    }
+    val effectiveBootLogs = if (liveStatus.bootLogTail.isNotEmpty()) {
+        liveStatus.bootLogTail
+    } else {
+        bootLogs
+    }
+    val guestExitedWithError = effectiveBootStage.startsWith("GUEST EXITED (") && !effectiveBootStage.endsWith("(0)")
+
     var showHud by remember { mutableStateOf(true) }
     var fps by remember { mutableIntStateOf(0) }
     var gpuSubmitUs by remember { mutableLongStateOf(0L) }
@@ -273,12 +288,12 @@ private fun DisplayViewport(
                     ) {
                         Text(
                             text = if (isCpuMode) {
-                                "EMULATOR / CPU SOFTWARE BOOT — $bootStage"
+                                "EMULATOR / CPU SOFTWARE BOOT — $effectiveBootStage"
                             } else {
-                                "PATH A OUT-OF-PROCESS GPU PIPELINE — $bootStage"
+                                "PATH A OUT-OF-PROCESS GPU PIPELINE — $effectiveBootStage"
                             },
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
+                            color = if (guestExitedWithError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                         )
                         Text(
                             text = if (isCpuMode) "Renderer: Software ANativeWindow / SwiftShader fallback" else "Host Vulkan Device: $gpuName",
@@ -295,7 +310,7 @@ private fun DisplayViewport(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
 
-                        if (bootLogs.isNotEmpty()) {
+                        if (effectiveBootLogs.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(6.dp))
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
@@ -306,11 +321,12 @@ private fun DisplayViewport(
                                     modifier = Modifier.padding(10.dp),
                                     verticalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
-                                    bootLogs.takeLast(6).forEach { line ->
+                                    effectiveBootLogs.takeLast(8).forEach { line ->
+                                        val isErrLine = line.contains("exited (") && !line.contains("exited (0)")
                                         Text(
                                             text = line,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.secondary
+                                            color = if (isErrLine) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
                                         )
                                     }
                                 }

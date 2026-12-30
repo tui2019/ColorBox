@@ -31,6 +31,15 @@ static int translate_path(const char* guest, PathBuf& out) {
         return 0;
     }
 
+    // Virtualize /proc/self/exe for stat/openat inside guest linker64
+    if (eq(guest, "/proc/self/exe") && prog_path && prog_path[0] == '/') {
+        u64 plen = strlen(prog_path);
+        if ((u64)rootlen + plen + 1 > sizeof(out.p)) return -ENAMETOOLONG;
+        memcpy(out.p, root, (u64)rootlen);
+        memcpy(out.p + rootlen, prog_path, plen + 1);
+        return 0;
+    }
+
     // Allow host real proc/dev/sys passthrough for specific safe nodes
     if (eq(guest, "/dev/null") || eq(guest, "/dev/zero") ||
         eq(guest, "/dev/urandom") || eq(guest, "/dev/random") ||
