@@ -555,6 +555,12 @@ class ContainerManager(private val context: Context) {
             if (!canon.startsWith(rootCanon)) continue
             if (!seenPaths.add(canon)) continue
             if (elf.isFile && elf.length() > 4096L) {
+                // If already patched from a previous APK build, restore .orig before re-patching
+                // so rt_entry always matches the currently installed libcos_runtime.so.
+                val orig = File(elf.parentFile, "${elf.name}.orig")
+                if (orig.exists() && orig.isFile) {
+                    orig.copyTo(elf, overwrite = true)
+                }
                 elf.setWritable(true, true)
                 val res = BionicSyscallPatcher.patchBinary(
                     target = elf,
@@ -695,6 +701,8 @@ class ContainerManager(private val context: Context) {
         val bootStage: String
 
         if (guestInit != null && isArm64Host) {
+            // Ensure guest linker64 .stubs match the currently installed libcos_runtime.so rt_entry
+            patchGuestBionicInRoot(rootDir)
             val guestRelative = "/" + guestInit.relativeTo(rootDir).path.replace('\\', '/')
             appendBootLine("[runtime] Launching guest ELF $guestRelative via libcos_runtime.so...")
             runCatching {

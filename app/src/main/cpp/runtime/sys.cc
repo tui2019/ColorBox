@@ -453,7 +453,15 @@ extern "C" i64 rt_sys(u64* x) {
         }
         case N_rt_sigaction:
             if (x[0] == 31) return 0; // Protect runtime's SIGSYS handler
-            return sc(N_rt_sigaction, x[0], x[1], x[2], x[3]);
+            if (x[1]) {
+                // Strip SIGSYS (bit 30) from sa_mask so guest signal handlers
+                // (e.g. init's sigfillset reboot/crash handlers) never mask SIGSYS.
+                struct { void* h; u64 flags; void* rest; u64 mask; } sa;
+                memcpy(&sa, (const void*)x[1], sizeof(sa));
+                sa.mask &= ~(1ul << 30);
+                return sc(N_rt_sigaction, x[0], (u64)&sa, x[2], x[3]);
+            }
+            return sc(N_rt_sigaction, x[0], 0, x[2], x[3]);
         case N_rt_sigprocmask: {
             if (!x[1]) return sc(N_rt_sigprocmask, x[0], 0, x[2], x[3]);
             u64 m = *(u64*)x[1];

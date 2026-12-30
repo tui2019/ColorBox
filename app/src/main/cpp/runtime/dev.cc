@@ -37,6 +37,12 @@ i64 dev_open(const char* g, int flags) {
         return binder_open(2, fd) ? fd : -EIO;
     }
 
+    // /dev/kmsg -> mirror guest init kernel logs to stderr so ColorBox captures them live
+    if (eq(g, "/dev/kmsg")) {
+        i64 fd = sc(N_fcntl, 2 /* stderr */, 1030 /* F_DUPFD_CLOEXEC */, 3);
+        if (fd >= 0) return fd;
+    }
+
     // /dev/ashmem emulated on memfd
     if (eq(g, "/dev/ashmem")) {
         return sc(N_memfd_create, (u64)"ashmem", 1 /* MFD_CLOEXEC */);
