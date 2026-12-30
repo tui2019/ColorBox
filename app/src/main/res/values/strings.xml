@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">ColorBox</string>
+    <string name="nav_containers">Containers</string>
+    <string name="nav_gpu">GPU &amp; Host</string>
+    <string name="nav_pipeline">Pipeline</string>
+    <string name="nav_logs">Logs</string>
+    <string name="action_download_ota">Download OTA</string>
+    <string name="action_import_firmware">Import Local</string>
+    <string name="action_create_sandbox">New AOSP / ColorOS Container</string>
+    <string name="action_boot_container">Boot Display</string>
+    <string name="action_stop_container">Stop Runtime</string>
+    <string name="action_gpu_selftest">Run Path A Mali Self-Test</string>
+    <string name="action_scan_bionic">Scan Bionic libc</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_clear_logs">Clear</string>
+    <string name="action_export_logs">Export ZIP</string>
+    <string name="action_back">Back</string>
+    <string name="action_delete">Delete container</string>
+    <string name="action_check_oplus_ota">Query OPLUS Server</string>
+    <string name="action_start_download">Start Resumable Download</string>
+    <string name="action_pause_download">Pause download</string>
+    <string name="action_resume_download">Resume download</string>
+    <string name="action_cancel_download">Cancel download</string>
+    <string name="ota_download_title">Download ColorOS 17 / AOSP OTA</string>
+    <string name="display_menu_title">ColorBox Control Overlay</string>
+    <string name="display_close">Return to Console</string>
+</resources>

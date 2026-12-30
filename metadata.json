@@ -1,0 +1,6 @@
+{
+  "name": "ColorBox",
+  "description": "Unrooted ColorOS 17 / Android 17 userspace container runtime with out-of-process Mali Vulkan GPU host and zero-copy display bridge",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
