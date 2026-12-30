@@ -391,17 +391,18 @@ struct ErofsContext {
                 decode_4b_range(n_init + n_2b, n_tail, static_cast<size_t>(bytes_init + bytes_2b));
             }
 
-            // Match Linux fs/erofs/zmap.c (z_erofs_load_compact_lcluster):
-            // - Without BIG_PCLUSTER, pack_blkaddr is the block BEFORE the first HEAD
-            //   in the pack (nblk starts at 1 -> pre-increment before assigning ex.pblk).
-            // - With BIG_PCLUSTER, pack_blkaddr is the exact block of the first HEAD
-            //   in the pack (nblk starts at 0 -> post-increment by cblks).
-            uint32_t cur_pblk = 0;
+            // Exact match with Linux fs/erofs/zmap.c (z_erofs_load_compact_lcluster):
+            // Compute each HEAD's physical block directly from its pack's base blkaddr,
+            // including cross-pack BIG_PCLUSTER CBLKCNT entries at pack offset 0.
+            uint64_t pack_start = 0;
+            uint32_t cur_pack_blk = 0;
             for (uint64_t i = 0; i < total_idx; ++i) {
                 if (is_pack_start[i]) {
-                    cur_pblk = pack_blkaddr[i];
+                    pack_start = i;
+                    cur_pack_blk = pack_blkaddr[i];
                 }
                 if (types[i] == Z_EROFS_LCLUSTER_TYPE_NONHEAD) continue;
+
                 uint32_t cblks = 1;
                 if (big_pcluster && i + 1 < total_idx &&
                     types[i + 1] == Z_EROFS_LCLUSTER_TYPE_NONHEAD &&
@@ -409,18 +410,40 @@ struct ErofsContext {
                     cblks = vals[i + 1] & 0x07FFu;
                     if (cblks == 0) cblks = 1;
                 }
+
+                uint32_t nblk = 0;
+                if (!big_pcluster) {
+                    nblk = 1;
+                    for (uint64_t k = pack_start; k < i; ++k) {
+                        if (types[k] != Z_EROFS_LCLUSTER_TYPE_NONHEAD) {
+                            ++nblk;
+                        }
+                    }
+                } else {
+                    int64_t k = static_cast<int64_t>(i - pack_start);
+                    while (k > 0) {
+                        --k;
+                        uint64_t idx = pack_start + static_cast<uint64_t>(k);
+                        if (types[idx] == Z_EROFS_LCLUSTER_TYPE_NONHEAD) {
+                            if (vals[idx] & Z_EROFS_LI_D0_CBLKCNT) {
+                                --k; // skip paired HEAD (if inside this pack)
+                                nblk += vals[idx] & 0x07FFu;
+                                continue;
+                            }
+                            if (vals[idx] > 1) {
+                                k -= static_cast<int64_t>(vals[idx]) - 2;
+                            }
+                            continue;
+                        }
+                        ++nblk;
+                    }
+                }
+
                 ErofsExtent ex{};
                 ex.type = types[i];
                 ex.la_start = i * lclustersize + (vals[i] & lclustermask);
-                if (!big_pcluster) {
-                    cur_pblk += 1;
-                    ex.pblk = cur_pblk;
-                    ex.pcluster_blks = 1;
-                } else {
-                    ex.pblk = cur_pblk;
-                    ex.pcluster_blks = cblks;
-                    cur_pblk += cblks;
-                }
+                ex.pblk = cur_pack_blk + nblk;
+                ex.pcluster_blks = big_pcluster ? cblks : 1u;
                 extents.push_back(ex);
             }
         }
